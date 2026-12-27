@@ -143,6 +143,8 @@ fn main() {
     // And Num Lock (numlock.rs, Mir patch 3023).
     println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=mir_num_lock_initial_hook");
     println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=mir_num_lock_changed_hook");
+    // The X11 primary output (display_config.rs, Mir patch 3035).
+    println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=mir_primary_output_hook");
     // Window menu on a client-drawn title bar, "not responding" pings and
     // user-driven vs refused activations (attention.rs, Mir patches
     // 3025 and 3026).

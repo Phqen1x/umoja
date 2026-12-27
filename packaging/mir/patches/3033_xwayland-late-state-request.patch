@@ -1,0 +1,141 @@
+Description: Xwayland: keep the state a client asks for while its window opens
+ Games on X11 (SDL, Unity) map their window and ask for
+ _NET_WM_STATE_FULLSCREEN right after. XWaylandSurface::attach_wl_surface()
+ reads the window's state at its start and, once the scene surface exists,
+ told the client that old state again. A request handled on the X11 thread
+ in between (0.3 ms was enough) had no scene surface to go to yet, and was
+ then overwritten: the game stayed a window with a title bar, or Umoja's
+ auto-maximize made it look almost fullscreen, with the picture and the
+ pointer a title bar's height apart. Which one won changed from start to
+ start.
+ .
+ A state asked for before the scene surface exists is now remembered and
+ applied once it does. cached.state is not set back, except for
+ override-redirect windows, which need it (they have no state of their own).
+ And while such a request waits, the client isn't told of the state the
+ shell opened the window with: SDL took "maximized" for the answer and kept
+ it when it recreated its window.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/src/server/frontend_xwayland/xwayland_surface.cpp
++++ b/src/server/frontend_xwayland/xwayland_surface.cpp
+@@ -665,6 +665,7 @@ void mf::XWaylandSurface::net_wm_state_client_message(uint32_t const (&data)[5])
+             new_state = new_state.with_net_wm_state_change(*connection, action, property);
+         }
+     }
++    remember_state_request(lock, new_state);
+     inform_client_of_window_state(std::move(lock), new_state);
+ 
+     request_scene_surface_state(new_state.active_mir_state());
+@@ -678,6 +679,7 @@ void mf::XWaylandSurface::wm_change_state_client_message(uint32_t const (&data)[
+ 
+     std::unique_lock lock{mutex};
+     auto const new_state = cached.state.with_wm_state(requested_state);
++    remember_state_request(lock, new_state);
+     inform_client_of_window_state(std::move(lock), new_state);
+ 
+     request_scene_surface_state(new_state.active_mir_state());
+@@ -722,6 +724,8 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         std::lock_guard lock{mutex};
+ 
+         state = cached.state;
++        // Anything asked for up to here is in cached.state. What comes later, until weak_scene_surface is set, is not.
++        state_requested_before_scene_surface.reset();
+ 
+         XWaylandSurfaceRole::populate_surface_data_scaled(wl_surface, scale, spec, keep_alive_until_spec_is_used);
+ 
+@@ -798,7 +802,12 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+     auto const surface = shell->create_surface(session, spec, observer, nullptr);
+     wm_shell.surface_registry->add_surface(surface, mw::Weak<WlSurface>(wl_surface));
+     XWaylandSurfaceObserverManager local_surface_observer_manager{surface, std::move(observer)};
+-    inform_client_of_window_state(std::unique_lock{mutex}, state);
++    if (std::unique_lock lock{mutex}; cached.override_redirect)
++    {
++        inform_client_of_window_state(std::move(lock), state);
++    }
++    // For other windows cached.state is already right: the observer has seen any state the shell chose instead of ours.
++    // Setting it back to what it was before the surface was created dropped requests made since.
+     auto const top_left = scaled_top_left_of(*surface) + scaled_content_offset_of(*surface);
+     auto const size = scaled_content_size_of(*surface);
+     inform_client_of_geometry(top_left.x, top_left.y, size.width, size.height);
+@@ -809,11 +818,13 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         std::nullopt,
+         XCB_STACK_MODE_ABOVE);
+ 
++    std::optional<StateTracker> late_state_request;
+     {
+         std::lock_guard lock{mutex};
+         client_session = local_client_session;
+         weak_scene_surface = surface;
+         surface_observer_manager = std::move(local_surface_observer_manager);
++        std::swap(late_state_request, state_requested_before_scene_surface);
+     }
+ 
+     xwm->remember_scene_surface(surface, window);
+@@ -822,6 +833,14 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+     // weak_scene_surface. Without weak_scene_surface they won't have been applied.
+     // Don't drop them on the floor.
+     apply_any_mods_to_scene_surface();
++
++    // The same goes for the window's state. Clients (SDL, so many games) map their window and ask for fullscreen right
++    // after, which often lands here, and showed as a window with a title bar instead.
++    if (late_state_request)
++    {
++        inform_client_of_window_state(std::unique_lock{mutex}, *late_state_request);
++        request_scene_surface_state(late_state_request->active_mir_state());
++    }
+ }
+ 
+ void mf::XWaylandSurface::move_resize(uint32_t detail)
+@@ -973,6 +992,12 @@ void mf::XWaylandSurface::scene_surface_focus_set(bool has_focus)
+ void mf::XWaylandSurface::scene_surface_state_set(MirWindowState new_state)
+ {
+     std::unique_lock lock{mutex};
++    if (state_requested_before_scene_surface)
++    {
++        // The state the shell opened the window with is about to be replaced by the one the client has asked for since.
++        // Don't tell the client of it in between: SDL took it for the answer, and kept it when it recreated its window.
++        return;
++    }
+     auto const state = cached.state.with_active_mir_state(new_state);
+     bool const override_redirect = cached.override_redirect;
+     inform_client_of_window_state(std::move(lock), state);
+@@ -1192,6 +1217,14 @@ void mf::XWaylandSurface::inform_client_of_geometry(
+         std::nullopt);
+ }
+ 
++void mf::XWaylandSurface::remember_state_request(ProofOfMutexLock const&, StateTracker requested)
++{
++    if (weak_scene_surface.expired())
++    {
++        state_requested_before_scene_surface = requested;
++    }
++}
++
+ void mf::XWaylandSurface::request_scene_surface_state(MirWindowState new_state)
+ {
+     std::shared_ptr<scene::Surface> scene_surface;
+--- a/src/server/frontend_xwayland/xwayland_surface.h
++++ b/src/server/frontend_xwayland/xwayland_surface.h
+@@ -176,6 +176,10 @@ private:
+         std::optional<geometry::Width> width,
+         std::optional<geometry::Height> height);
+ 
++    /// Notes a state the client asked for, so a request that arrives while attach_wl_surface() is creating the scene
++    /// surface can be applied once there is one
++    void remember_state_request(ProofOfMutexLock const&, StateTracker requested);
++
+     /// Requests the scene surface be put into the given state
+     /// If the request results in an actual surface state change, the observer will be notified
+     /// Should NOT be called under lock
+@@ -268,6 +272,8 @@ private:
+         auto try_get_resize_event() -> std::shared_ptr<MirInputEvent const>;
+     } surface_observer_manager;
+     std::unique_ptr<shell::SurfaceSpecification> nullable_pending_spec;
++    /// The last state the client asked for while there was no scene surface to apply it to
++    std::optional<StateTracker> state_requested_before_scene_surface;
+     std::shared_ptr<XWaylandClientManager::Session> client_session;
+     std::weak_ptr<scene::Surface> weak_scene_surface;
+     std::weak_ptr<scene::Surface> effective_parent;

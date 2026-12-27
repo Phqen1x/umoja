@@ -1,0 +1,238 @@
+Description: Xwayland: let fullscreen games use an emulated resolution
+ X11 clients can't change the monitor's mode under Wayland. When a game picks
+ another resolution (XRandR), Xwayland emulates it: it sets
+ _XWAYLAND_RANDR_EMU_MONITOR_RECTS on the game's windows, and scales a window
+ up to the monitor, and the pointer to match, for as long as the X window is
+ exactly as big as the emulated monitor. Mir resized fullscreen windows to
+ the real monitor instead, which ended the scaling at once: the game drew
+ 1680x1050 in a corner of a bigger window, or thought the pointer was
+ somewhere else.
+ .
+ A fullscreen window now gets the emulated size when there is one for its
+ monitor, as mutter does. The X server is also always sent the position with
+ the size: a window that lost its title bar kept its old position there, a
+ title bar's height off.
+ .
+ Properties are now read one at a time. attach_wl_surface() and
+ property_notify() read them on different threads, and an older reply handled
+ last put back the old value ("not set", for this property).
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/src/server/frontend_xwayland/xcb_connection.h
++++ b/src/server/frontend_xwayland/xcb_connection.h
+@@ -312,6 +312,7 @@ public:
+     DECLARE_ATOM(_NET_CLIENT_LIST);
+     DECLARE_ATOM(_NET_CLIENT_LIST_STACKING);
+     DECLARE_ATOM(_MOTIF_WM_HINTS);
++    DECLARE_ATOM(_XWAYLAND_RANDR_EMU_MONITOR_RECTS);
+     DECLARE_ATOM(CLIPBOARD);
+     DECLARE_ATOM(CLIPBOARD_MANAGER);
+     DECLARE_ATOM(UTF8_STRING);
+--- a/src/server/frontend_xwayland/xwayland_surface.cpp
++++ b/src/server/frontend_xwayland/xwayland_surface.cpp
+@@ -440,6 +440,20 @@ mf::XWaylandSurface::XWaylandSurface(
+               [this](auto hints)
+               {
+                   motif_wm_hints(hints);
++              }),
++          property_handler<std::vector<uint32_t>>(
++              connection,
++              window,
++              connection->_XWAYLAND_RANDR_EMU_MONITOR_RECTS,
++              {
++                  [this](auto rects)
++                  {
++                      emulated_monitor_rects(rects);
++                  },
++                  [this](auto)
++                  {
++                      emulated_monitor_rects({});
++                  }
+               })}
+ {
+     cached.geometry = geometry;
+@@ -690,8 +704,11 @@ void mf::XWaylandSurface::property_notify(xcb_atom_t property)
+     auto const handler = property_handlers.find(property);
+     if (handler != property_handlers.end())
+     {
+-        auto completion = handler->second();
+-        completion();
++        {
++            std::lock_guard lock{property_read_mutex};
++            auto completion = handler->second();
++            completion();
++        }
+ 
+         apply_any_mods_to_scene_surface();
+     }
+@@ -740,9 +757,19 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+     std::vector<std::function<void()>> reply_functions;
+ 
+     // Read all properties
+-    for (auto const& handler : property_handlers)
+     {
+-        reply_functions.push_back(handler.second());
++        // property_notify() reads them too, on another thread. One at a time, or a reply from before a change could be
++        // handled after the reply from after it, leaving us with the old value.
++        std::lock_guard lock{property_read_mutex};
++        std::vector<std::function<void()>> property_replies;
++        for (auto const& handler : property_handlers)
++        {
++            property_replies.push_back(handler.second());
++        }
++        for (auto const& property_reply : property_replies)
++        {
++            property_reply();
++        }
+     }
+ 
+     std::shared_ptr<XWaylandClientManager::Session> local_client_session;
+@@ -833,6 +860,7 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+     // weak_scene_surface. Without weak_scene_surface they won't have been applied.
+     // Don't drop them on the floor.
+     apply_any_mods_to_scene_surface();
++    inform_client_of_scene_surface_geometry();
+ 
+     // The same goes for the window's state. Clients (SDL, so many games) map their window and ask for fullscreen right
+     // after, which often lands here, and showed as a window with a title bar instead.
+@@ -1014,24 +1042,71 @@ void mf::XWaylandSurface::scene_surface_state_set(MirWindowState new_state)
+             std::nullopt,
+             XCB_STACK_MODE_BELOW);
+     }
++
++    // Entering or leaving fullscreen starts or ends the use of an emulated monitor's size
++    inform_client_of_scene_surface_geometry();
+ }
+ 
+ void mf::XWaylandSurface::scene_surface_resized(geometry::Size const& new_size)
+ {
+-    inform_client_of_geometry(std::nullopt, std::nullopt, new_size.width, new_size.height);
+-    connection->flush();
++    // A window gaining or losing its title bar only hears of its new content size, but the content has moved too. The X
++    // server was left with the old position, a title bar's height off.
++    if (scene_surface())
++    {
++        inform_client_of_scene_surface_geometry();
++    }
++    else
++    {
++        inform_client_of_geometry(std::nullopt, std::nullopt, new_size.width, new_size.height);
++        connection->flush();
++    }
+ }
+ 
+ void mf::XWaylandSurface::scene_surface_moved_to(geometry::Point const& new_top_left)
+ {
+-    std::unique_lock lock{mutex};
+-    auto const scene_surface = weak_scene_surface.lock();
+-    lock.unlock();
++    if (scene_surface())
++    {
++        inform_client_of_scene_surface_geometry();
++    }
++    else
++    {
++        inform_client_of_geometry(new_top_left.x, new_top_left.y, std::nullopt, std::nullopt);
++        connection->flush();
++    }
++}
+ 
+-    auto const content_offset = scene_surface ? scaled_content_offset_of(*scene_surface) : geom::Displacement{};
+-    auto const offset_new_top_left = new_top_left + content_offset;
+-    inform_client_of_geometry(offset_new_top_left.x, offset_new_top_left.y, std::nullopt, std::nullopt);
+-    connection->flush();
++void mf::XWaylandSurface::inform_client_of_scene_surface_geometry()
++{
++    if (auto const surface = scene_surface())
++    {
++        auto const top_left = scaled_top_left_of(*surface.value()) + scaled_content_offset_of(*surface.value());
++        auto const size = scaled_content_size_of(*surface.value());
++        inform_client_of_geometry(top_left.x, top_left.y, size.width, size.height);
++        connection->flush();
++    }
++}
++
++void mf::XWaylandSurface::emulated_monitor_rects(std::vector<uint32_t> const& rects)
++{
++    // x, y, width, height for each of the client's monitors
++    std::vector<geom::Rectangle> monitors;
++    for (size_t i = 0; i + 4 <= rects.size(); i += 4)
++    {
++        monitors.push_back({
++            {static_cast<int32_t>(rects[i]), static_cast<int32_t>(rects[i + 1])},
++            {static_cast<int32_t>(rects[i + 2]), static_cast<int32_t>(rects[i + 3])}});
++    }
++
++    {
++        std::lock_guard lock{mutex};
++        if (cached.emulated_monitors == monitors)
++        {
++            return;
++        }
++        cached.emulated_monitors = std::move(monitors);
++    }
++
++    inform_client_of_scene_surface_geometry();
+ }
+ 
+ void mf::XWaylandSurface::scene_surface_close_requested()
+@@ -1186,9 +1261,23 @@ void mf::XWaylandSurface::inform_client_of_geometry(
+     std::optional<geometry::Height> height)
+ {
+     std::unique_lock lock{mutex};
+-    auto const geometry = geom::Rectangle{
++    auto geometry = geom::Rectangle{
+         {x.value_or(cached.geometry.left()), y.value_or(cached.geometry.top())},
+         {width.value_or(cached.geometry.size.width), height.value_or(cached.geometry.size.height)}};
++    // A game that picked a lower resolution (XRandR) gets it emulated by Xwayland, which scales the window up to the
++    // monitor and maps the pointer to it, but only while the X window is exactly as big as the emulated monitor. So a
++    // fullscreen window gets that size, not the real monitor's, as in mutter.
++    if (cached.state.active_mir_state() == mir_window_state_fullscreen)
++    {
++        for (auto const& monitor : cached.emulated_monitors)
++        {
++            if (monitor.top_left == geometry.top_left)
++            {
++                geometry.size = monitor.size;
++                break;
++            }
++        }
++    }
+     if (geometry == cached.geometry)
+     {
+         return;
+--- a/src/server/frontend_xwayland/xwayland_surface.h
++++ b/src/server/frontend_xwayland/xwayland_surface.h
+@@ -176,6 +176,11 @@ private:
+         std::optional<geometry::Width> width,
+         std::optional<geometry::Height> height);
+ 
++    /// Tells the client where its scene surface is now, position and size
++    void inform_client_of_scene_surface_geometry();
++
++    void emulated_monitor_rects(std::vector<uint32_t> const& rects);
++
+     /// Notes a state the client asked for, so a request that arrives while attach_wl_surface() is creating the scene
+     /// surface can be applied once there is one
+     void remember_state_request(ProofOfMutexLock const&, StateTracker requested);
+@@ -222,6 +227,8 @@ private:
+     std::map<xcb_window_t, std::function<std::function<void()>()>> const property_handlers;
+ 
+     std::mutex mutable mutex;
++    /// Held while reading properties, so that they are handled in the order they were read. Locked before mutex.
++    std::mutex property_read_mutex;
+ 
+     /// Cached version of properties on the X server
+     struct
+@@ -247,6 +254,9 @@ private:
+ 
+         xcb_window_t transient_for{XCB_WINDOW_NONE};
+         std::vector<xcb_atom_t> wm_types;
++
++        /// Where the client thinks its monitors are, and how big, while it uses a resolution Xwayland emulates for it
++        std::vector<geometry::Rectangle> emulated_monitors;
+     } cached;
+ 
+     /// When we send a configure we push it to the back, when we get notified of a configure we pop it and all the ones

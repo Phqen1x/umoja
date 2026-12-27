@@ -237,3 +237,23 @@ When the archive moves to a new Mir, bump `UPSTREAM` (and refresh the patch).
   (canonical/mir#3249). Outputs now record the CRTC each holds, per DRM
   device, and skip one another holds; `schedule_flip()` logs and falls back
   to setting the CRTC instead of throwing if two still meet.
+- `patches/3033_xwayland-late-state-request.patch` (umoja35): X11 games (SDL,
+  Unity) opened fullscreen or as a window with a title bar at random. They
+  ask for fullscreen right after mapping, and a request that came while Mir
+  was creating the window's surface was overwritten with the state from
+  before it. Such a request is now kept and applied once the surface exists.
+- `patches/3034_xwayland-emulated-resolutions.patch` (umoja35): a fullscreen
+  X11 window gets the size of the resolution Xwayland emulates for it
+  (`_XWAYLAND_RANDR_EMU_MONITOR_RECTS`), as in mutter. Resizing it to the real
+  monitor made Xwayland stop scaling the picture and the pointer. Also keeps
+  the X11 position right when the title bar goes, and handles property
+  replies in order.
+- `patches/3035_xwayland-primary-output.patch` (umoja35): makes the output
+  named by `mir_primary_output_hook` (umoja-mir's `display_config.rs`) the
+  X11 primary output. Without one, games took the first output, usually the
+  laptop panel, and listed only its resolutions. X11 sees logical sizes, so a
+  scaled monitor still offers those rather than the panel's own.
+- `patches/3036_xwayland-fullscreen-monitor.patch` (umoja35): an X11 window
+  goes fullscreen on the monitor the client moved it to, not the one it was
+  first placed or maximized on. Needed with 3035: games now ask for the
+  primary monitor.

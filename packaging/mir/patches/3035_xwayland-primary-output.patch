@@ -1,0 +1,189 @@
+Description: Xwayland: set the X11 primary output from the shell's
+ Mir has no primary monitor, so X11 had none either. Games then take the
+ first output, often the laptop's panel, and offer only the resolutions of
+ that one.
+ .
+ If the server executable exports mir_primary_output_hook(char* name,
+ size_t size), which writes the primary output's name and returns non-zero,
+ the X11 window manager makes that output the primary one: at start, when
+ the outputs change, and before a new window if the shell's choice changed.
+ Without the hook nothing changes.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/src/server/frontend_xwayland/xwayland_wm.cpp
++++ b/src/server/frontend_xwayland/xwayland_wm.cpp
+@@ -34,7 +34,10 @@
+ #include <mir/frontend/surface_stack.h>
+ #include <mir/scene/null_observer.h>
+ 
++#include <xcb/randr.h>
++
+ #include <cstring>
++#include <dlfcn.h>
+ #include <boost/throw_exception.hpp>
+ 
+ namespace mf = mir::frontend;
+@@ -99,6 +102,38 @@ auto init_xfixes(mf::XCBConnection const& connection) -> xcb_query_extension_rep
+     return xfixes;
+ }
+ 
++auto init_randr(mf::XCBConnection const& connection) -> xcb_query_extension_reply_t const*
++{
++    auto const randr = xcb_get_extension_data(connection, &xcb_randr_id);
++    if (!randr || !randr->present)
++    {
++        mir::log_warning("randr not available");
++        return nullptr;
++    }
++
++    // The server only answers requests newer than 1.1 once it has been asked for its version
++    auto const cookie = xcb_randr_query_version(connection, 1, 3);
++    auto const reply = mir::make_unique_cptr(xcb_randr_query_version_reply(connection, cookie, nullptr));
++    return reply ? randr : nullptr;
++}
++
++// Mir has no primary monitor, but a shell may. If the server executable exports mir_primary_output_hook() it writes the
++// name of its primary output to the buffer and returns non-zero, or returns 0 if it has none. Without the hook X11 is
++// left without a primary output, as before.
++auto shell_primary_output() -> std::string
++{
++    using PrimaryOutputHook = int (*)(char* name, size_t size);
++    static auto const hook = reinterpret_cast<PrimaryOutputHook>(dlsym(RTLD_DEFAULT, "mir_primary_output_hook"));
++
++    char name[128] = "";
++    if (!hook || !hook(name, sizeof name))
++    {
++        return {};
++    }
++    name[sizeof name - 1] = '\0';
++    return name;
++}
++
+ auto focus_mode_to_string(uint32_t focus_mode) -> std::string
+ {
+     switch (focus_mode)
+@@ -137,6 +172,7 @@ mf::XWaylandWM::XWaylandWM(
+     float assumed_surface_scale)
+     : connection{std::make_shared<XCBConnection>(fd)},
+       xfixes{init_xfixes(*connection)},
++      randr{init_randr(*connection)},
+       wayland_connector(wayland_connector),
+       wayland_client{wayland_client},
+       wm_shell{std::static_pointer_cast<XWaylandWMShell>(wayland_connector->get_extension("x11-support"))},
+@@ -196,6 +232,12 @@ mf::XWaylandWM::XWaylandWM(
+         connection->_NET_CLIENT_LIST_STACKING,
+         empty_list);
+ 
++    if (randr)
++    {
++        xcb_randr_select_input(*connection, connection->root_window(), XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE);
++        apply_primary_output();
++    }
++
+     connection->flush();
+ 
+     cursors->apply_default_to(connection->root_window());
+@@ -672,6 +714,13 @@ void mf::XWaylandWM::handle_event(xcb_generic_event_t* event)
+         break;
+     }
+ 
++    if (randr && (event->response_type & ~0x80) == randr->first_event + XCB_RANDR_SCREEN_CHANGE_NOTIFY)
++    {
++        // Monitors came or went: Xwayland forgets the primary output when it goes away
++        applied_primary_output.clear();
++        apply_primary_output();
++    }
++
+     if (xfixes)
+     {
+         auto const xfixes_type = event->response_type - xfixes->first_event;
+@@ -756,6 +805,57 @@ void mf::XWaylandWM::handle_property_notify(xcb_property_notify_event_t *event)
+     }
+ }
+ 
++void mf::XWaylandWM::apply_primary_output()
++{
++    if (!randr)
++    {
++        return;
++    }
++
++    auto const wanted = shell_primary_output();
++    if (wanted.empty() || wanted == applied_primary_output)
++    {
++        return;
++    }
++
++    auto const root = connection->root_window();
++    auto const resources = make_unique_cptr(xcb_randr_get_screen_resources_current_reply(
++        *connection, xcb_randr_get_screen_resources_current(*connection, root), nullptr));
++    auto const current = make_unique_cptr(xcb_randr_get_output_primary_reply(
++        *connection, xcb_randr_get_output_primary(*connection, root), nullptr));
++    if (!resources || !current)
++    {
++        return;
++    }
++
++    auto const outputs = xcb_randr_get_screen_resources_current_outputs(resources.get());
++    for (int i = 0; i < xcb_randr_get_screen_resources_current_outputs_length(resources.get()); ++i)
++    {
++        auto const info = make_unique_cptr(xcb_randr_get_output_info_reply(
++            *connection, xcb_randr_get_output_info(*connection, outputs[i], XCB_CURRENT_TIME), nullptr));
++        if (!info)
++        {
++            continue;
++        }
++
++        std::string const name{
++            reinterpret_cast<char const*>(xcb_randr_get_output_info_name(info.get())),
++            static_cast<size_t>(xcb_randr_get_output_info_name_length(info.get()))};
++        if (name == wanted)
++        {
++            // Setting it sends another screen change, so leave it alone when it is right
++            if (current->output != outputs[i])
++            {
++                xcb_randr_set_output_primary(*connection, root, outputs[i]);
++                connection->flush();
++            }
++            applied_primary_output = wanted;
++            return;
++        }
++    }
++    // Not there yet: tried again when the outputs change or a window is created
++}
++
+ void mf::XWaylandWM::handle_create_notify(xcb_create_notify_event_t *event)
+ {
+     if (verbose_xwayland_logging_enabled())
+@@ -772,6 +872,8 @@ void mf::XWaylandWM::handle_create_notify(xcb_create_notify_event_t *event)
+ 
+     if (!connection->is_ours(event->window))
+     {
++        // Picks up a primary monitor changed in the shell's settings, which X hears nothing of. Cheap when it hasn't.
++        apply_primary_output();
+         manage_window(
+             event->window,
+             geom::Rectangle{{event->x, event->y}, {event->width, event->height}},
+--- a/src/server/frontend_xwayland/xwayland_wm.h
++++ b/src/server/frontend_xwayland/xwayland_wm.h
+@@ -95,6 +95,9 @@ private:
+     /// May occasionally be called multiple times for the same window
+     void manage_window(xcb_window_t window, geometry::Rectangle const& geometry, bool override_redirect);
+ 
++    /// Makes the monitor the shell calls primary the X11 primary output, for games and toolkits that start there
++    void apply_primary_output();
++
+     void handle_event(xcb_generic_event_t* event);
+     void handle_create_notify(xcb_create_notify_event_t *event);
+     void handle_motion_notify(xcb_motion_notify_event_t *event);
+@@ -111,6 +114,8 @@ private:
+     void handle_error(xcb_generic_error_t* event);
+ 
+     xcb_query_extension_reply_t const* const xfixes; ///< Must not be freed, can be null
++    xcb_query_extension_reply_t const* const randr; ///< Must not be freed, can be null
++    std::string applied_primary_output; ///< Only used on the thread that handles X events
+     std::shared_ptr<WaylandConnector> const wayland_connector;
+     wl_client* const wayland_client;
+     std::shared_ptr<XWaylandWMShell> const wm_shell;

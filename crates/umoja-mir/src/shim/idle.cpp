@@ -71,14 +71,14 @@ struct HideableCursor : mir::graphics::Cursor {
         : wrapped{std::move(wrapped)} {}
 
     void show(std::shared_ptr<mir::graphics::CursorImage> const& image) override {
-        std::lock_guard lock{mutex};
+        std::unique_lock lock{mutex};
         last = image;
-        if (!forced_hidden) wrapped->show(image);
+        if (!forced_hidden) apply(lock);
     }
     void hide() override {
-        std::lock_guard lock{mutex};
+        std::unique_lock lock{mutex};
         last.reset();
-        wrapped->hide();
+        if (!forced_hidden) apply(lock);
     }
     void move_to(mir::geometry::Point position) override { wrapped->move_to(position); }
     void scale(float new_scale) override { wrapped->scale(new_scale); }
@@ -88,13 +88,29 @@ struct HideableCursor : mir::graphics::Cursor {
     auto needs_compositing() const -> bool override { return wrapped->needs_compositing(); }
 
     void set_forced_hidden(bool hidden) {
-        std::lock_guard lock{mutex};
+        std::unique_lock lock{mutex};
         if (hidden == forced_hidden) return;
         forced_hidden = hidden;
-        if (hidden) {
-            wrapped->hide();
-        } else if (last) {
-            wrapped->show(last);
+        apply(lock);
+    }
+
+    // Brings the wrapped cursor in line with `last` and `forced_hidden`,
+    // without holding the mutex while calling it. Mir's software cursor
+    // announces a scene change from show() and hide(), and Mir's cursor
+    // controller answers that by looking up the image under the pointer
+    // again, which can come straight back here on the same thread. Holding
+    // the mutex hung that thread, then every other one that moved the
+    // pointer: no more clicks or motion for any app.
+    void apply(std::unique_lock<std::mutex>& lock) {
+        // Whoever changed it last wins: a call that finds something newer
+        // when it is done applies that too.
+        for (auto applying = ++generation;; applying = generation) {
+            auto const wanted = forced_hidden ? nullptr : last;
+            lock.unlock();
+            if (wanted) wrapped->show(wanted);
+            else wrapped->hide();
+            lock.lock();
+            if (applying == generation) return;
         }
     }
 
@@ -102,6 +118,7 @@ struct HideableCursor : mir::graphics::Cursor {
     std::mutex mutex;
     std::shared_ptr<mir::graphics::CursorImage> last;
     bool forced_hidden = false;
+    uint64_t generation = 0; // counts the changes the wrapped cursor must hear of
 };
 
 std::mutex g_cursor_mutex;

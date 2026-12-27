@@ -12,6 +12,7 @@
 use crate::outputs::{self, MonitorConfig};
 use crate::tiling::Rect;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_char, c_int};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::Notify;
@@ -338,6 +339,31 @@ pub fn outputs() -> BTreeMap<i32, OutputState> {
 /// The primary monitor's output id, or -1 with no outputs.
 pub fn primary_output_id() -> i32 {
     PRIMARY_ID.load(Ordering::SeqCst)
+}
+
+/// The primary monitor's name, for the X11 primary output (Mir patch 3035);
+/// exported by build.rs's linker flags. Games start on that output and offer
+/// its resolutions. Writes a NUL-terminated name and returns 1, or returns 0
+/// when there is none, or it doesn't fit.
+///
+/// # Safety
+/// `name` must point to `size` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mir_primary_output_hook(name: *mut c_char, size: usize) -> c_int {
+    let primary = std::panic::catch_unwind(|| {
+        let map = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&primary_output_id()).map(|o| o.name.clone())
+    });
+    let Ok(Some(primary)) = primary else { return 0 };
+    if name.is_null() || primary.is_empty() || primary.len() >= size {
+        return 0;
+    }
+    // SAFETY: the caller gives `size` bytes, and the name and its NUL fit.
+    unsafe {
+        std::ptr::copy_nonoverlapping(primary.as_ptr(), name.cast::<u8>(), primary.len());
+        name.add(primary.len()).write(0);
+    }
+    1
 }
 
 fn connected_names(map: &BTreeMap<i32, OutputState>) -> Vec<String> {

@@ -1,0 +1,156 @@
+Description: Xwayland: fullscreen on the monitor the client moved to
+ X11 clients choose the monitor to be fullscreen on by moving their window
+ there first. Mir places new windows itself, so the window could be on
+ another monitor by the time it went fullscreen, and a maximized window
+ always went fullscreen on the monitor it was maximized on, wherever it had
+ moved since. A game set to one monitor covered another, at that one's size.
+ .
+ The X11 front end now remembers the last position the client asked for, and
+ sends it along with the change to fullscreen unless the window has been
+ moved since. MirAL uses a position that comes with fullscreen to choose the
+ monitor. Wayland clients never send one, so nothing changes for them.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/src/miral/basic_window_manager.cpp
++++ b/src/miral/basic_window_manager.cpp
+@@ -1394,6 +1394,15 @@ void miral::BasicWindowManager::place_and_size_for_state(
+                 }
+             }
+ 
++            // A window told where to be as it goes fullscreen goes fullscreen on that monitor
++            if (new_state == mir_window_state_fullscreen && modifications.top_left().is_set())
++            {
++                if (auto const result = display_area_for(restore_rect))
++                {
++                    return result.value();
++                }
++            }
++
+             return display_area_for(window_info);
+         }();
+ 
+@@ -1896,6 +1905,11 @@ auto miral::BasicWindowManager::place_new_surface(WindowSpecification parameters
+     {
+         display_area = display_area_for_output_id(parameters.output_id().value());
+     }
++    if (!display_area && parameters.state().value() == mir_window_state_fullscreen && parameters.top_left().is_set())
++    {
++        // Only X11 windows come with a position, when the client asked for one
++        display_area = display_area_for(Rectangle{parameters.top_left().value(), proposed_size}).value_or(nullptr);
++    }
+     if (!display_area)
+     {
+         display_area = active_display_area();
+--- a/src/server/frontend_xwayland/xwayland_surface.cpp
++++ b/src/server/frontend_xwayland/xwayland_surface.cpp
+@@ -595,6 +595,7 @@ void mf::XWaylandSurface::configure_request(xcb_configure_request_event_t* event
+         pending_spec(lock).top_left = geom::Point{
+             event->value_mask & XCB_CONFIG_WINDOW_X ? geom::X{event->x} : cached.geometry.left(),
+             event->value_mask & XCB_CONFIG_WINDOW_Y ? geom::Y{event->y} : cached.geometry.top()};
++        requested_position = RequestedPosition{pending_spec(lock).top_left.value(), std::nullopt};
+     }
+ 
+     // Mir seems to not like it when only one dimension is specified
+@@ -624,6 +625,7 @@ void mf::XWaylandSurface::configure_request(xcb_configure_request_event_t* event
+     {
+         lock.unlock();
+         apply_any_mods_to_scene_surface();
++        note_result_of_requested_position();
+     }
+ 
+ }
+@@ -822,6 +824,12 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         {
+             spec.update_from(*pending_spec.value());
+         }
++        // The shell puts a fullscreen window on the monitor it has a position on. Without a request from the client the
++        // position is only a default, and the shell chooses.
++        if (state.active_mir_state() == mir_window_state_fullscreen && !requested_position && spec.top_left)
++        {
++            spec.top_left.consume();
++        }
+         spec.server_side_decorated = !cached.override_redirect && !cached.motif_decorations_disabled;
+         prep_surface_spec(lock, spec);
+     }
+@@ -860,6 +868,7 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+     // weak_scene_surface. Without weak_scene_surface they won't have been applied.
+     // Don't drop them on the floor.
+     apply_any_mods_to_scene_surface();
++    note_result_of_requested_position();
+     inform_client_of_scene_surface_geometry();
+ 
+     // The same goes for the window's state. Clients (SDL, so many games) map their window and ask for fullscreen right
+@@ -1314,20 +1323,44 @@ void mf::XWaylandSurface::remember_state_request(ProofOfMutexLock const&, StateT
+     }
+ }
+ 
++void mf::XWaylandSurface::note_result_of_requested_position()
++{
++    std::lock_guard lock{mutex};
++    auto const scene_surface = weak_scene_surface.lock();
++    if (scene_surface && requested_position)
++    {
++        requested_position->resulting_top_left = scene_surface->top_left();
++    }
++}
++
+ void mf::XWaylandSurface::request_scene_surface_state(MirWindowState new_state)
+ {
+     std::shared_ptr<scene::Surface> scene_surface;
++    std::optional<geom::Point> position;
+ 
+     {
+         std::lock_guard lock{mutex};
+         scene_surface = weak_scene_surface.lock();
++        // Clients choose the monitor to be fullscreen on by moving there first. The shell may have placed the window
++        // somewhere else, so say where the client wanted it, unless it was moved (say, by the user) since.
++        if (scene_surface &&
++            new_state == mir_window_state_fullscreen &&
++            requested_position &&
++            requested_position->resulting_top_left == scene_surface->top_left())
++        {
++            position = as_point(as_displacement(requested_position->position) * (1.0f / scale));
++        }
+     }
+ 
+     if (scene_surface && scene_surface->state() != new_state)
+     {
+         shell::SurfaceSpecification mods;
+         mods.state = new_state;
+-        // Just state is set so no need for scale_surface_spec()
++        if (position)
++        {
++            mods.top_left = *position;
++        }
++        // The position is scaled already, so no need for prep_surface_spec()
+         shell->modify_surface(scene_surface->session().lock(), scene_surface, mods);
+     }
+ }
+--- a/src/server/frontend_xwayland/xwayland_surface.h
++++ b/src/server/frontend_xwayland/xwayland_surface.h
+@@ -185,6 +185,9 @@ private:
+     /// surface can be applied once there is one
+     void remember_state_request(ProofOfMutexLock const&, StateTracker requested);
+ 
++    /// Remembers where the shell put the window for the client's last position request
++    void note_result_of_requested_position();
++
+     /// Requests the scene surface be put into the given state
+     /// If the request results in an actual surface state change, the observer will be notified
+     /// Should NOT be called under lock
+@@ -284,6 +287,13 @@ private:
+     std::unique_ptr<shell::SurfaceSpecification> nullable_pending_spec;
+     /// The last state the client asked for while there was no scene surface to apply it to
+     std::optional<StateTracker> state_requested_before_scene_surface;
++    struct RequestedPosition
++    {
++        geometry::Point position; ///< As the client gave it, in X11 coordinates
++        std::optional<geometry::Point> resulting_top_left; ///< The scene surface's position after that
++    };
++    /// The last position the client asked for, for choosing the monitor it is fullscreen on
++    std::optional<RequestedPosition> requested_position;
+     std::shared_ptr<XWaylandClientManager::Session> client_session;
+     std::weak_ptr<scene::Surface> weak_scene_surface;
+     std::weak_ptr<scene::Surface> effective_parent;

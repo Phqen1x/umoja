@@ -44,4 +44,8 @@ dch --append "Explicit sync: keep commits waiting for their fences in order inst
 dch --append "Ask for high-priority EGL contexts for compositing where the driver allows it, so a game keeping the GPU busy does not hold up the desktop."
 dch --append "Send wl_surface.enter for a newly bound wl_output only after its geometry, modes and done, so Qt apps stop logging unexpected wl_surface.enter."
 dch --append "Never give two outputs the same CRTC when screens wake from DPMS off, and log instead of aborting if two meet on one, so waking a laptop with an external monitor no longer ends the session."
+dch --append "Xwayland: apply a window state the client asks for while its window is still opening, so games that go fullscreen as they start no longer end up as a window at random."
+dch --append "Xwayland: give a fullscreen window the resolution Xwayland emulates for it, so games at another resolution fill the screen and get the pointer where it is."
+dch --append "Xwayland: set the X11 primary output from the shell's (mir_primary_output_hook), so games start on it and offer its resolutions."
+dch --append "Xwayland: go fullscreen on the monitor the client moved its window to."
 echo "$PWD"

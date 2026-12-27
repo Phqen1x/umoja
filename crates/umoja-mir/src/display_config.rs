@@ -149,27 +149,180 @@ fn rotation_of(transform: u32) -> &'static str {
 
 /// Modes the kernel advertises for a connector (sysfs lists "WxH" lines).
 fn kernel_modes(connector: &str) -> Vec<(u32, u32)> {
+    let mut sizes = Vec::new();
+    for (w, h, _) in kernel_mode_rates(connector) {
+        if !sizes.contains(&(w, h)) {
+            sizes.push((w, h));
+        }
+    }
+    sizes
+}
+
+/// Every mode of a connector with its refresh rate, preferred first. The
+/// rates come from the DRM connector (sysfs only has sizes); without access
+/// to it each size is listed once at 60 Hz.
+fn kernel_mode_rates(connector: &str) -> Vec<(u32, u32, f64)> {
     let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
         return Vec::new();
     };
-    let mut modes = Vec::new();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.split_once('-').map(|(_, c)| c) != Some(connector) {
+        let Some((card, conn)) = name.split_once('-') else {
+            continue;
+        };
+        if conn != connector {
             continue;
         }
+        let id = std::fs::read_to_string(e.path().join("connector_id"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        if let Some(modes) = id.and_then(|id| drm_modes(card, id))
+            && !modes.is_empty()
+        {
+            return modes;
+        }
+        let mut modes = Vec::new();
         if let Ok(text) = std::fs::read_to_string(e.path().join("modes")) {
             for line in text.lines() {
                 if let Some((w, h)) = line.trim().trim_end_matches('i').split_once('x')
                     && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
-                    && !modes.contains(&(w, h))
+                    && !modes.iter().any(|m: &(u32, u32, f64)| (m.0, m.1) == (w, h))
                 {
-                    modes.push((w, h));
+                    modes.push((w, h, 60.0));
                 }
             }
         }
+        return modes;
     }
-    modes
+    Vec::new()
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DrmModeInfo {
+    clock: u32,
+    hdisplay: u16,
+    hsync_start: u16,
+    hsync_end: u16,
+    htotal: u16,
+    hskew: u16,
+    vdisplay: u16,
+    vsync_start: u16,
+    vsync_end: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    flags: u32,
+    kind: u32,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmGetConnector {
+    encoders_ptr: u64,
+    modes_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_modes: u32,
+    count_props: u32,
+    count_encoders: u32,
+    encoder_id: u32,
+    connector_id: u32,
+    connector_type: u32,
+    connector_type_id: u32,
+    connection: u32,
+    mm_width: u32,
+    mm_height: u32,
+    subpixel: u32,
+    pad: u32,
+}
+
+const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
+const DRM_MODE_FLAG_INTERLACE: u32 = 1 << 4;
+const DRM_MODE_FLAG_DBLSCAN: u32 = 1 << 5;
+
+/// DRM_IOCTL_MODE_GETCONNECTOR = _IOWR('d', 0xA7, struct drm_mode_get_connector).
+fn getconnector_request() -> libc::c_ulong {
+    let size = std::mem::size_of::<DrmGetConnector>() as libc::c_ulong;
+    (3 << 30) | (size << 16) | ((b'd' as libc::c_ulong) << 8) | 0xA7
+}
+
+fn mode_rate(m: &DrmModeInfo) -> f64 {
+    let (h, v) = (m.htotal as f64, m.vtotal as f64);
+    if h == 0.0 || v == 0.0 {
+        return m.vrefresh as f64;
+    }
+    let mut rate = m.clock as f64 * 1000.0 / (h * v);
+    if m.flags & DRM_MODE_FLAG_INTERLACE != 0 {
+        rate *= 2.0;
+    }
+    if m.flags & DRM_MODE_FLAG_DBLSCAN != 0 {
+        rate /= 2.0;
+    }
+    if m.vscan > 1 {
+        rate /= m.vscan as f64;
+    }
+    rate
+}
+
+/// The connector's modes straight from the kernel, read-only (no DRM master
+/// needed). Preferred mode first, then largest and fastest.
+fn drm_modes(card: &str, connector_id: u32) -> Option<Vec<(u32, u32, f64)>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/dri/{card}"))
+        .ok()?;
+    let fd = file.as_raw_fd();
+    let req = getconnector_request();
+    let mut arg = DrmGetConnector {
+        connector_id,
+        ..Default::default()
+    };
+    // First call asks for the count, the second fills the list. The mode
+    // list can change between the two (hotplug), so retry once.
+    for _ in 0..2 {
+        arg.count_modes = 0;
+        arg.modes_ptr = 0;
+        arg.count_props = 0;
+        arg.count_encoders = 0;
+        arg.props_ptr = 0;
+        arg.prop_values_ptr = 0;
+        arg.encoders_ptr = 0;
+        // SAFETY: arg is a valid drm_mode_get_connector for this ioctl.
+        if unsafe { libc::ioctl(fd, req, &mut arg) } != 0 {
+            return None;
+        }
+        let n = arg.count_modes as usize;
+        let mut list = vec![DrmModeInfo::default(); n.max(1)];
+        arg.modes_ptr = list.as_mut_ptr() as u64;
+        arg.count_modes = n as u32;
+        // SAFETY: modes_ptr points to room for count_modes mode infos.
+        if unsafe { libc::ioctl(fd, req, &mut arg) } != 0 {
+            return None;
+        }
+        if arg.count_modes as usize > n {
+            continue;
+        }
+        list.truncate(arg.count_modes as usize);
+        let mut out: Vec<(bool, u32, u32, f64)> = Vec::new();
+        for m in &list {
+            if m.flags & DRM_MODE_FLAG_INTERLACE != 0 {
+                continue;
+            }
+            let (w, h) = (m.hdisplay as u32, m.vdisplay as u32);
+            let rate = mode_rate(m);
+            if !out.iter().any(|o| (o.1, o.2) == (w, h) && (o.3 - rate).abs() < 0.01) {
+                out.push((m.kind & DRM_MODE_TYPE_PREFERRED != 0, w, h, rate));
+            }
+        }
+        // Preferred first, then the kernel's order (already by size).
+        out.sort_by_key(|o| !o.0);
+        return Some(out.into_iter().map(|o| (o.1, o.2, o.3)).collect());
+    }
+    None
 }
 
 /// Bumped on every monitor change (input capture zones follow it).
@@ -240,18 +393,30 @@ fn current_state() -> (u32, Vec<Monitor>, Vec<LogicalMonitor>, Props) {
         );
         let (cw, ch) = o.pixel_size();
         let builtin = hidpi::is_builtin_connector(&o.name);
-        let mut sizes = kernel_modes(&o.name);
-        if !sizes.contains(&(cw, ch)) {
-            sizes.insert(0, (cw, ch));
-        }
-        let modes: Vec<Mode> = sizes
+        let mut listed = kernel_mode_rates(&o.name);
+        // The mode on screen: this size at the nearest listed rate, or
+        // exactly what Mir reports when the kernel doesn't list it.
+        let cur = listed
             .iter()
             .enumerate()
-            .map(|(i, &(w, h))| {
-                let current = (w, h) == (cw, ch);
-                let rate = if current { o.refresh } else { 60.0 };
+            .filter(|(_, m)| (m.0, m.1) == (cw, ch))
+            .min_by(|a, b| {
+                (a.1.2 - o.refresh)
+                    .abs()
+                    .total_cmp(&(b.1.2 - o.refresh).abs())
+            })
+            .map(|(i, _)| i);
+        match cur {
+            Some(i) => listed[i].2 = o.refresh,
+            None => listed.insert(0, (cw, ch, o.refresh)),
+        }
+        let cur = cur.unwrap_or(0);
+        let modes: Vec<Mode> = listed
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h, rate))| {
                 let mut props = Props::new();
-                props.insert("is-current".into(), prop(current));
+                props.insert("is-current".into(), prop(i == cur));
                 // The kernel lists the preferred mode first.
                 props.insert("is-preferred".into(), prop(i == 0));
                 (

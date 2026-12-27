@@ -25,6 +25,7 @@ mod location;
 mod lock;
 mod login;
 mod media_keys;
+mod monitor_labels;
 mod menu_api;
 mod menu_gap;
 mod modal;
@@ -191,6 +192,8 @@ fn build(app: &adw::Application) {
     // Volume, brightness and playback keys, and their on-screen display.
     osd::init(app);
     media_keys::own_name();
+    // Settings > Displays' "identify" numbers.
+    monitor_labels::own_name();
     brightness::Brightness::get();
 }
 

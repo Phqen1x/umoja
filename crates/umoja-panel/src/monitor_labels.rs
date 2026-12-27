@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use gio::prelude::*;
 use gtk4 as gtk;
-use gtk4::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use umoja_common::{blur, monitors};
@@ -30,7 +29,7 @@ const XML: &str = r#"
 
 thread_local! {
     static LABELS: RefCell<Vec<gtk::Window>> = const { RefCell::new(Vec::new()) };
-    static OWNER: RefCell<Option<(String, gio::BusNameWatcherId)>> = const { RefCell::new(None) };
+    static OWNER: RefCell<Option<(String, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
 }
 
 pub fn own_name() {
@@ -87,8 +86,8 @@ fn watch_sender(conn: &gio::DBusConnection, sender: &str) {
         if o.as_ref().is_some_and(|(s, _)| s == sender) {
             return;
         }
-        if let Some((_, id)) = o.take() {
-            gio::bus_unwatch_name(id);
+        if let Some((_, unwatch)) = o.take() {
+            unwatch();
         }
         let id = gio::bus_watch_name_on_connection(
             conn,
@@ -97,7 +96,8 @@ fn watch_sender(conn: &gio::DBusConnection, sender: &str) {
             |_, _, _| {},
             |_, _| hide(),
         );
-        *o = Some((sender.to_string(), id));
+        // gio doesn't export the id's type by name, so keep how to undo it.
+        *o = Some((sender.to_string(), Box::new(move || gio::bus_unwatch_name(id))));
     });
 }
 

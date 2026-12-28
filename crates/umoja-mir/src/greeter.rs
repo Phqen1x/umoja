@@ -67,6 +67,8 @@ pub fn prepare(display_file_name: &str) {
         .join("umoja-greeter");
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join(display_file_name);
+    // Left by a login screen that ended with the lid closed.
+    let _ = std::fs::remove_file(dir.join(format!("{display_file_name}.lid-open")));
     match crate::outputs::default_hidpi_layout() {
         Some(yaml) => {
             if let Err(e) = std::fs::write(&file, yaml) {
@@ -125,7 +127,11 @@ pub fn launch(wayland_display: &str) {
             // Let the screens move apart first (display_config::start_greeter),
             // so the greeter's windows open on their final monitors: a
             // fullscreen window stays where it was when its screen moves.
-            let expected = umoja_common::hidpi::connected_panels().len();
+            let lid_closed = crate::display_config::lid_hides_panel();
+            let expected = umoja_common::hidpi::connected_panels()
+                .iter()
+                .filter(|p| !(lid_closed && p.is_builtin()))
+                .count();
             for _ in 0..30 {
                 if crate::display_config::greeter_layout_settled(expected) {
                     break;

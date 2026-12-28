@@ -159,69 +159,132 @@ fn kernel_modes(connector: &str) -> Vec<(u32, u32)> {
     sizes
 }
 
-/// Mir names connectors by DRM type ("DisplayPort-1"), sysfs by the kernel's
-/// short name ("DP-1").
-fn kernel_connector_name(mir: &str) -> String {
-    for (long, short) in [
-        ("DisplayPort-", "DP-"),
-        ("S-Video-", "SVIDEO-"),
-        ("9-pin DIN-", "DIN-"),
-    ] {
-        if let Some(n) = mir.strip_prefix(long) {
-            return format!("{short}{n}");
-        }
-    }
-    mir.to_string()
+/// A connector in `/sys/class/drm`.
+struct KernelConnector {
+    path: std::path::PathBuf,
+    card: String,
+    /// The kernel's name ("DP-10").
+    name: String,
+    /// Mir's name for it ("DisplayPort-8").
+    mir: String,
+    id: Option<u32>,
+    status: String,
 }
 
-fn same_kernel_connector(sysfs: &str, mir: &str) -> bool {
-    sysfs == mir || sysfs == kernel_connector_name(mir)
+/// Mir's names for the connectors of each card, given the kernel's in the
+/// kernel's order. Mir counts the ports of each type, where the kernel
+/// numbers them for good: a dock's monitors get new connectors whenever it is
+/// plugged in, so with seven ports built in the first can be "DP-10" to the
+/// kernel, but it is "DisplayPort-8" to Mir. Cards after the first add theirs
+/// ("DisplayPort-1-1").
+fn mir_connector_names(cards: &[Vec<String>]) -> Vec<Vec<String>> {
+    cards
+        .iter()
+        .enumerate()
+        .map(|(card, names)| {
+            let mut counts: HashMap<&str, u32> = HashMap::new();
+            names
+                .iter()
+                .map(|name| {
+                    let kind = name.rsplit_once('-').map_or(name.as_str(), |(k, _)| k);
+                    let n = counts.entry(kind).or_default();
+                    *n += 1;
+                    outputs::mir_port(&match card {
+                        0 => format!("{kind}-{n}"),
+                        _ => format!("{kind}-{card}-{n}"),
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Every connector of every card, with the names Mir gives them.
+fn kernel_connectors() -> Vec<KernelConnector> {
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).map(|s| s.trim().to_string());
+    let mut cards: BTreeMap<u32, Vec<KernelConnector>> = BTreeMap::new();
+    for e in std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let Some((card, name)) = file.split_once('-') else {
+            continue;
+        };
+        let Some(number) = card.strip_prefix("card").and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        cards.entry(number).or_default().push(KernelConnector {
+            card: card.to_string(),
+            name: name.to_string(),
+            mir: String::new(),
+            id: read(e.path().join("connector_id")).ok().and_then(|t| t.parse().ok()),
+            status: read(e.path().join("status")).unwrap_or_default(),
+            path: e.path(),
+        });
+    }
+    for connectors in cards.values_mut() {
+        // Mir goes through them as the kernel lists them; by id is the same
+        // unless ids were reused.
+        let order = drm_connector_ids(&connectors[0].card).unwrap_or_default();
+        connectors.sort_by_key(|c| {
+            let place = order.iter().position(|id| Some(*id) == c.id);
+            (place.unwrap_or(usize::MAX), c.id)
+        });
+    }
+    let names: Vec<Vec<String>> = cards
+        .values()
+        .map(|c| c.iter().map(|c| c.name.clone()).collect())
+        .collect();
+    let mir = mir_connector_names(&names).into_iter().flatten();
+    let mut all: Vec<KernelConnector> = cards.into_values().flatten().collect();
+    for (c, name) in all.iter_mut().zip(mir) {
+        c.mir = name;
+    }
+    all
+}
+
+/// The kernel's connector for one of Mir's. Hybrid laptops have the same port
+/// name on both GPUs (DP-1 on the Intel and the NVIDIA card); only a connected
+/// one is the screen. Falls back on the kernel's number, in case Mir left a
+/// card out and so counts the cards differently.
+fn find_connector<'a>(all: &'a [KernelConnector], mir: &str) -> Option<&'a KernelConnector> {
+    let live = || all.iter().filter(|c| c.status != "disconnected");
+    live()
+        .find(|c| c.mir == mir)
+        .or_else(|| live().find(|c| c.name == mir || outputs::mir_port(&c.name) == mir))
+}
+
+/// Mir's name for a connected kernel connector ("DP-10").
+pub(crate) fn mir_name_of(kernel: &str) -> Option<String> {
+    kernel_connectors()
+        .into_iter()
+        .find(|c| c.name == kernel && c.status == "connected")
+        .map(|c| c.mir)
 }
 
 /// Every mode of a connector with its refresh rate, preferred first. The
 /// rates come from the DRM connector (sysfs only has sizes); without access
 /// to it each size is listed once at 60 Hz.
 fn kernel_mode_rates(connector: &str) -> Vec<(u32, u32, f64)> {
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+    let all = kernel_connectors();
+    let Some(c) = find_connector(&all, connector) else {
         return Vec::new();
     };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some((card, conn)) = name.split_once('-') else {
-            continue;
-        };
-        if !same_kernel_connector(conn, connector) {
-            continue;
-        }
-        // Hybrid laptops have the same port name on both GPUs (DP-1 on the
-        // Intel and the NVIDIA card); only the connected one is the screen.
-        if std::fs::read_to_string(e.path().join("status"))
-            .is_ok_and(|s| s.trim() == "disconnected")
-        {
-            continue;
-        }
-        let id = std::fs::read_to_string(e.path().join("connector_id"))
-            .ok()
-            .and_then(|t| t.trim().parse::<u32>().ok());
-        if let Some(modes) = id.and_then(|id| drm_modes(card, id))
-            && !modes.is_empty()
-        {
-            return modes;
-        }
-        let mut modes = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(e.path().join("modes")) {
-            for line in text.lines() {
-                if let Some((w, h)) = line.trim().trim_end_matches('i').split_once('x')
-                    && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
-                    && !modes.iter().any(|m: &(u32, u32, f64)| (m.0, m.1) == (w, h))
-                {
-                    modes.push((w, h, 60.0));
-                }
-            }
-        }
+    if let Some(modes) = c.id.and_then(|id| drm_modes(&c.card, id))
+        && !modes.is_empty()
+    {
         return modes;
     }
-    Vec::new()
+    let mut modes = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(c.path.join("modes")) {
+        for line in text.lines() {
+            if let Some((w, h)) = line.trim().trim_end_matches('i').split_once('x')
+                && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+                && !modes.iter().any(|m: &(u32, u32, f64)| (m.0, m.1) == (w, h))
+            {
+                modes.push((w, h, 60.0));
+            }
+        }
+    }
+    modes
 }
 
 #[repr(C)]
@@ -265,14 +328,78 @@ struct DrmGetConnector {
     pad: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct DrmCardResources {
+    fb_ptr: u64,
+    crtc_ptr: u64,
+    connector_ptr: u64,
+    encoder_ptr: u64,
+    count_fbs: u32,
+    count_crtcs: u32,
+    count_connectors: u32,
+    count_encoders: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
+}
+
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 const DRM_MODE_FLAG_INTERLACE: u32 = 1 << 4;
 const DRM_MODE_FLAG_DBLSCAN: u32 = 1 << 5;
 
-/// DRM_IOCTL_MODE_GETCONNECTOR = _IOWR('d', 0xA7, struct drm_mode_get_connector).
+/// _IOWR('d', nr, T)
+fn drm_iowr<T>(nr: libc::c_ulong) -> libc::c_ulong {
+    let size = std::mem::size_of::<T>() as libc::c_ulong;
+    (3 << 30) | (size << 16) | ((b'd' as libc::c_ulong) << 8) | nr
+}
+
+/// DRM_IOCTL_MODE_GETCONNECTOR
 fn getconnector_request() -> libc::c_ulong {
-    let size = std::mem::size_of::<DrmGetConnector>() as libc::c_ulong;
-    (3 << 30) | (size << 16) | ((b'd' as libc::c_ulong) << 8) | 0xA7
+    drm_iowr::<DrmGetConnector>(0xA7)
+}
+
+fn open_card(card: &str) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/dri/{card}"))
+        .inspect_err(|e| tracing::warn!(card, error = %e, "cannot open DRM node"))
+        .ok()
+}
+
+/// A card's connector ids in the kernel's order (DRM_IOCTL_MODE_GETRESOURCES).
+/// Read-only, and doesn't probe the monitors.
+fn drm_connector_ids(card: &str) -> Option<Vec<u32>> {
+    use std::os::fd::AsRawFd;
+    let file = open_card(card)?;
+    let req = drm_iowr::<DrmCardResources>(0xA0);
+    let mut count = 0;
+    // The count first, then the list; again if more came in between.
+    for _ in 0..4 {
+        let mut ids = vec![0u32; count];
+        let mut arg = DrmCardResources {
+            connector_ptr: ids.as_mut_ptr() as u64,
+            count_connectors: count as u32,
+            ..Default::default()
+        };
+        // SAFETY: connector_ptr has room for count_connectors ids, and the
+        // other counts are 0, so nothing else is written.
+        if unsafe { libc::ioctl(file.as_raw_fd(), req, &mut arg) } != 0 {
+            return None;
+        }
+        let now = arg.count_connectors as usize;
+        if count > 0 && now <= count {
+            ids.truncate(now);
+            return Some(ids);
+        }
+        if now == 0 {
+            return Some(Vec::new());
+        }
+        count = now;
+    }
+    None
 }
 
 fn mode_rate(m: &DrmModeInfo) -> f64 {
@@ -297,12 +424,7 @@ fn mode_rate(m: &DrmModeInfo) -> f64 {
 /// needed). Preferred mode first, then largest and fastest.
 fn drm_modes(card: &str, connector_id: u32) -> Option<Vec<(u32, u32, f64)>> {
     use std::os::fd::AsRawFd;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(format!("/dev/dri/{card}"))
-        .inspect_err(|e| tracing::warn!(card, error = %e, "cannot open DRM node for mode rates"))
-        .ok()?;
+    let file = open_card(card)?;
     let fd = file.as_raw_fd();
     let req = getconnector_request();
     let mut arg = DrmGetConnector {
@@ -655,25 +777,335 @@ fn place_new_outputs(
 /// Rewrite the `.display` file if a connected monitor is missing from it.
 /// Mir reloads the file and moves the monitor. No file means Mir's own
 /// side-by-side default is already in charge.
-fn ensure_new_outputs_placed(display_file: &str) {
+fn ensure_new_outputs_placed(display_file: &str) -> bool {
     let path = outputs::config_dir().join(display_file);
     let Ok(yaml) = std::fs::read_to_string(&path) else {
-        return;
+        return false;
     };
     let Some(listed) = default_layout_outputs(&yaml) else {
-        return;
+        return false;
     };
     let map = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(configs) = place_new_outputs(&map, &listed) else {
-        return;
+        return false;
     };
     match std::fs::write(&path, outputs::render_display_yaml(std::slice::from_ref(&configs))) {
-        Ok(()) => tracing::info!(
-            outputs = ?configs.iter().map(|c| (&c.connector, c.x, c.y)).collect::<Vec<_>>(),
-            "placed new monitors to the right of the saved layout"
-        ),
-        Err(e) => tracing::warn!(error = %e, "could not update display config"),
+        Ok(()) => {
+            tracing::info!(
+                outputs = ?configs.iter().map(|c| (&c.connector, c.x, c.y)).collect::<Vec<_>>(),
+                "placed new monitors to the right of the saved layout"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not update display config");
+            false
+        }
     }
+}
+
+/// Connector -> monitor (vendor, model and serial number).
+type Monitors = BTreeMap<String, String>;
+
+/// The connected monitors that can be told apart (shim/monitor_identity.cpp).
+static MONITORS: Mutex<Monitors> = Mutex::new(BTreeMap::new());
+
+fn parse_monitors(lines: &str) -> Monitors {
+    lines
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(connector, monitor)| (connector.to_string(), monitor.to_string()))
+        .collect()
+}
+
+pub fn monitors_identified(lines: &str) {
+    *MONITORS.lock().unwrap_or_else(|e| e.into_inner()) = parse_monitors(lines);
+}
+
+/// Old connector -> new, for monitors that `saved` has on another connector
+/// than they are on now. An entry in the way of a new name gets a name that
+/// became free, so that no two end up the same.
+fn moved_monitors(saved: &Monitors, now: &Monitors) -> Monitors {
+    let mut moved = Monitors::new();
+    for (connector, monitor) in now {
+        if saved.get(connector) != Some(monitor)
+            && let Some((old, _)) = saved.iter().find(|(_, m)| *m == monitor)
+        {
+            moved.insert(old.clone(), connector.clone());
+        }
+    }
+    let taken: Vec<String> = moved.values().filter(|n| !moved.contains_key(*n)).cloned().collect();
+    let free: Vec<String> =
+        moved.keys().filter(|o| !moved.values().any(|n| n == *o)).cloned().collect();
+    moved.extend(taken.into_iter().zip(free));
+    moved
+}
+
+/// A `.display` file with its connectors renamed.
+fn rename_in_display(yaml: &str, moved: &Monitors) -> String {
+    let mut out = String::with_capacity(yaml.len());
+    for line in yaml.lines() {
+        let name = line.trim().strip_suffix(':').unwrap_or("");
+        match moved.get(name) {
+            Some(new) => out.push_str(&line.replace(name, new)),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A `monitors.xml` with its connectors renamed.
+fn rename_in_monitors_xml(xml: &str, moved: &Monitors) -> String {
+    const OPEN: &str = "<connector>";
+    let mut parts = xml.split(OPEN);
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        out.push_str(OPEN);
+        let (name, rest) = part.split_at(part.find('<').unwrap_or(0));
+        let new = moved.iter().find(|(old, _)| {
+            name == old.as_str() || name == outputs::gnome_connector(old)
+        });
+        match new {
+            Some((_, new)) => out.push_str(&outputs::gnome_connector(new)),
+            None => out.push_str(name),
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Which monitor each connector in the saved layout stands for.
+fn monitors_file(display_file: &str) -> std::path::PathBuf {
+    outputs::config_dir().join(format!("{display_file}.monitors"))
+}
+
+/// Keep the saved layout with the monitors it is for. The files name
+/// connectors, and a dock's monitors can come back on other ones: without
+/// this they would count as new, and lose their place, mode and scale. True
+/// if the layout file was rewritten.
+fn follow_moved_monitors(display_file: &str) -> bool {
+    let now = MONITORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if now.is_empty() {
+        return false;
+    }
+    let file = monitors_file(display_file);
+    let saved = parse_monitors(&std::fs::read_to_string(&file).unwrap_or_default());
+    let moved = moved_monitors(&saved, &now);
+    let name = |n: &String| moved.get(n).unwrap_or(n).clone();
+    let mut keep: Monitors = saved.iter().map(|(c, m)| (name(c), m.clone())).collect();
+    keep.extend(now);
+    if keep == saved {
+        return false;
+    }
+    let mut rewritten = false;
+    if !moved.is_empty() {
+        tracing::info!(?moved, "monitors came back on other connectors");
+        let dir = outputs::config_dir();
+        let rename = |path: std::path::PathBuf, f: fn(&str, &Monitors) -> String| {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return false;
+            };
+            std::fs::write(&path, f(&text, &moved))
+                .inspect_err(|e| tracing::warn!(error = %e, "could not update display config"))
+                .is_ok()
+        };
+        // The .display file last: if monitors.xml is newer it is imported.
+        rename(dir.join("monitors.xml"), rename_in_monitors_xml);
+        rename(lid_open_file(display_file), rename_in_display);
+        rewritten = rename(dir.join(display_file), rename_in_display);
+        let rename_chosen = |chosen: &mut Option<(Vec<String>, String)>| {
+            if let Some((set, primary)) = chosen {
+                *set = set.iter().map(name).collect();
+                set.sort_unstable();
+                *primary = name(primary);
+            }
+        };
+        rename_chosen(&mut CHOSEN_PRIMARY.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(hidden) = HIDDEN_PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            rename_chosen(&mut hidden.chosen);
+        }
+    }
+    let lines: String = keep.iter().map(|(c, m)| format!("{c}\t{m}\n")).collect();
+    if let Err(e) = std::fs::write(&file, lines) {
+        tracing::warn!(error = %e, "could not save which monitor is where");
+    }
+    rewritten
+}
+
+/// The built-in panel, while it is off because the lid is closed.
+struct HiddenPanel {
+    panels: Vec<MonitorConfig>,
+    /// CHOSEN_PRIMARY from before, to go back to.
+    chosen: Option<(Vec<String>, String)>,
+}
+
+static HIDDEN_PANEL: Mutex<Option<HiddenPanel>> = Mutex::new(None);
+
+/// Where the layout from before the lid closed is kept, so that it also comes
+/// back if the session ends meanwhile.
+fn lid_open_file(display_file: &str) -> std::path::PathBuf {
+    outputs::config_dir().join(format!("{display_file}.lid-open"))
+}
+
+/// The lid opened or closed (lid.rs).
+pub fn lid_changed() {
+    CHANGED.notify_one();
+}
+
+/// Whether the built-in panel should be off: the lid is closed and there is
+/// another monitor to use.
+pub fn lid_hides_panel() -> bool {
+    crate::lid::closed() && connected_connectors().iter().any(|c| !is_builtin(c))
+}
+
+/// `configs` with the panel listed as off, if the lid has it off. Mir
+/// switches on a monitor that the layout doesn't mention.
+fn with_hidden_panel(mut configs: Vec<MonitorConfig>) -> Vec<MonitorConfig> {
+    if let Some(hidden) = HIDDEN_PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for p in &hidden.panels {
+            if !configs.iter().any(|c| c.connector == p.connector) {
+                configs.push(MonitorConfig {
+                    connector: p.connector.clone(),
+                    enabled: false,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    configs
+}
+
+/// `configs` with the panel back on, right of the other monitors: what to
+/// keep of a layout chosen in Settings while the lid is closed.
+fn with_panel_on(mut configs: Vec<MonitorConfig>, panels: &[MonitorConfig]) -> Vec<MonitorConfig> {
+    let logical_width = |c: &MonitorConfig| {
+        let across = if matches!(c.rotation, "left" | "right") { c.height } else { c.width };
+        (across as f64 / c.scale.max(0.1)).round() as i32
+    };
+    configs.retain(|c| !panels.iter().any(|p| p.connector == c.connector));
+    let mut x = configs.iter().filter(|c| c.enabled).map(|c| c.x + logical_width(c)).max().unwrap_or(0);
+    for p in panels {
+        configs.push(MonitorConfig { x, y: 0, primary: false, ..p.clone() });
+        x += logical_width(p);
+    }
+    configs
+}
+
+/// What each monitor shows now.
+fn current_config(o: &OutputState, primary: bool) -> MonitorConfig {
+    let (width, height) = o.pixel_size();
+    MonitorConfig {
+        connector: o.name.clone(),
+        x: o.rect.x,
+        y: o.rect.y,
+        scale: o.scale,
+        width,
+        height,
+        rate: o.refresh,
+        rotation: rotation_of(transform_of(o.orientation)),
+        primary,
+        enabled: true,
+    }
+}
+
+/// The layout for a closed lid, as (monitors that stay on, panels to switch
+/// off). The rest keep their arrangement, moved to start at 0,0; one of them
+/// is primary: the one that was, else the leftmost. None when the panel is
+/// already off, or is the only monitor on.
+fn lid_closed_layout(
+    map: &BTreeMap<i32, OutputState>,
+    primary: i32,
+) -> Option<(Vec<MonitorConfig>, Vec<MonitorConfig>)> {
+    let (panels, mut on): (Vec<MonitorConfig>, Vec<MonitorConfig>) = map
+        .iter()
+        .map(|(id, o)| current_config(o, *id == primary))
+        .partition(|c| is_builtin(&c.connector));
+    if panels.is_empty() || on.is_empty() {
+        return None;
+    }
+    let left = on.iter().map(|c| c.x).min()?;
+    let top = on.iter().map(|c| c.y).min()?;
+    for c in &mut on {
+        c.x -= left;
+        c.y -= top;
+    }
+    if !on.iter().any(|c| c.primary) {
+        on.iter_mut().min_by_key(|c| (c.x, c.y))?.primary = true;
+    }
+    Some((on, panels))
+}
+
+/// Switch the built-in panel off while the lid is closed and another monitor
+/// is connected, and back on after, as mutter does: otherwise windows, the
+/// login screen and the unlock prompt can be where nobody sees them. True if
+/// the layout file was rewritten, so more changes are on the way.
+fn sync_lid(display_file: &str) -> bool {
+    let path = outputs::config_dir().join(display_file);
+    let saved = lid_open_file(display_file);
+    if lid_hides_panel() {
+        let map = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some((on, panels)) = lid_closed_layout(&map, primary_output_id()) else {
+            return false;
+        };
+        let mut hidden = HIDDEN_PANEL.lock().unwrap_or_else(|e| e.into_inner());
+        if hidden.is_none() {
+            // Without a copy to go back to, leave the panel on.
+            let before = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+                let all: Vec<_> = map.values().map(|o| current_config(o, false)).collect();
+                outputs::render_display_yaml(&[all])
+            });
+            if let Err(e) = std::fs::write(&saved, before) {
+                tracing::warn!(error = %e, "lid closed: could not save the display layout");
+                return false;
+            }
+            let mut chosen = CHOSEN_PRIMARY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut names: Vec<String> = on.iter().map(|c| c.connector.clone()).collect();
+            names.sort_unstable();
+            let before = chosen.clone();
+            // Unless there is a choice for just these monitors already.
+            if outputs::stored_primary(&names).is_none()
+                && let Some(p) = on.iter().find(|c| c.primary)
+            {
+                *chosen = Some((names, p.connector.clone()));
+            }
+            *hidden = Some(HiddenPanel { panels, chosen: before });
+        }
+        drop(hidden);
+        let configs = with_hidden_panel(on);
+        return match std::fs::write(&path, outputs::render_display_yaml(&[configs])) {
+            Ok(()) => {
+                tracing::info!("lid closed: built-in panel off");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "lid closed: could not write the display layout");
+                false
+            }
+        };
+    }
+    let Some(hidden) = HIDDEN_PANEL.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return false;
+    };
+    *CHOSEN_PRIMARY.lock().unwrap_or_else(|e| e.into_inner()) = hidden.chosen;
+    restore_lid_open_layout(display_file)
+}
+
+/// Put back the layout from before the lid closed, if there is one. Also at
+/// start, for a session that ended with the lid closed.
+pub fn restore_lid_open_layout(display_file: &str) -> bool {
+    let saved = lid_open_file(display_file);
+    let Ok(yaml) = std::fs::read_to_string(&saved) else {
+        return false;
+    };
+    // Written in place: Mir watches the file.
+    if let Err(e) = std::fs::write(outputs::config_dir().join(display_file), yaml) {
+        tracing::warn!(error = %e, "could not restore the display layout");
+        return false;
+    }
+    let _ = std::fs::remove_file(&saved);
+    tracing::info!("built-in panel back on");
+    true
 }
 
 /// The login screen's arrangement: every screen side by side, top-aligned,
@@ -716,7 +1148,8 @@ fn greeter_layout(map: &BTreeMap<i32, OutputState>) -> Option<Vec<MonitorConfig>
 /// `expected` screens and they already sit side by side.
 pub fn greeter_layout_settled(expected: usize) -> bool {
     let map = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
-    !map.is_empty() && map.len() >= expected && greeter_layout(&map).is_none()
+    let panel_to_go = map.values().any(|o| is_builtin(&o.name)) && lid_hides_panel();
+    !map.is_empty() && map.len() >= expected && !panel_to_go && greeter_layout(&map).is_none()
 }
 
 /// On the login screen, put the screens side by side, as GDM does (Mir's
@@ -728,8 +1161,11 @@ pub fn start_greeter(display_file: &'static str) {
         loop {
             CHANGED.notified().await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if sync_lid(display_file) {
+                continue; // back here when the screens have changed
+            }
             let map = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let Some(configs) = greeter_layout(&map) else {
+            let Some(configs) = greeter_layout(&map).map(with_hidden_panel) else {
                 continue;
             };
             let path = outputs::config_dir().join(display_file);
@@ -742,6 +1178,15 @@ pub fn start_greeter(display_file: &'static str) {
             }
         }
     });
+}
+
+/// The primary monitor of a layout, with the set of monitors it is for.
+fn chosen_in(configs: &[MonitorConfig]) -> Option<(Vec<String>, String)> {
+    let primary = configs.iter().find(|c| c.enabled && c.primary)?;
+    let mut set: Vec<String> =
+        configs.iter().filter(|c| c.enabled).map(|c| c.connector.clone()).collect();
+    set.sort_unstable();
+    Some((set, primary.connector.clone()))
 }
 
 pub struct DisplayConfig {
@@ -772,30 +1217,32 @@ impl DisplayConfig {
             return Ok(());
         }
         let dir = outputs::config_dir();
-        let yaml = outputs::render_display_yaml(std::slice::from_ref(&configs));
+        let yaml = outputs::render_display_yaml(&[with_hidden_panel(configs.clone())]);
         std::fs::write(dir.join(self.display_file), yaml)
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         if method == 2 {
-            std::fs::write(
-                dir.join("monitors.xml"),
-                outputs::render_monitors_xml(&configs),
-            )
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            // With the lid closed, Settings doesn't know of the panel. Keep it
+            // in what is stored, and for when the lid opens.
+            let mut keep = configs.clone();
+            if let Some(hidden) = HIDDEN_PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                keep = with_panel_on(keep, &hidden.panels);
+                hidden.chosen = chosen_in(&keep);
+                std::fs::write(
+                    lid_open_file(self.display_file),
+                    outputs::render_display_yaml(std::slice::from_ref(&keep)),
+                )
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            }
+            std::fs::write(dir.join("monitors.xml"), outputs::render_monitors_xml(&keep))
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         }
         tracing::info!(
             method,
             outputs = configs.len(),
             "applied monitor configuration"
         );
-        if let Some(p) = configs.iter().find(|c| c.enabled && c.primary) {
-            let mut set: Vec<String> = configs
-                .iter()
-                .filter(|c| c.enabled)
-                .map(|c| c.connector.clone())
-                .collect();
-            set.sort_unstable();
-            *CHOSEN_PRIMARY.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((set, p.connector.clone()));
+        if let Some(chosen) = chosen_in(&configs) {
+            *CHOSEN_PRIMARY.lock().unwrap_or_else(|e| e.into_inner()) = Some(chosen);
             changed();
         }
         Ok(())
@@ -840,20 +1287,12 @@ fn is_builtin(connector: &str) -> bool {
     ["eDP", "LVDS", "DSI"].iter().any(|p| connector.starts_with(p))
 }
 
-/// Connectors the kernel reports as connected (on or off).
+/// Connected monitors (on or off), by Mir's names.
 fn connected_connectors() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = entries
-        .flatten()
-        .filter(|e| {
-            std::fs::read_to_string(e.path().join("status")).is_ok_and(|s| s.trim() == "connected")
-        })
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.split_once('-').map(|(_, c)| c.to_string())
-        })
+    let mut out: Vec<String> = kernel_connectors()
+        .into_iter()
+        .filter(|c| c.status == "connected")
+        .map(|c| c.mir)
         .collect();
     out.sort();
     out.dedup();
@@ -987,7 +1426,16 @@ pub fn start(display_file: &'static str) {
             CHANGED.notified().await;
             // Coalesce bursts (hotplug sends several updates).
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            ensure_new_outputs_placed(display_file);
+            // Mir reloads the file; let the monitors move before going by
+            // where they are.
+            const RELOAD: std::time::Duration = std::time::Duration::from_millis(400);
+            if follow_moved_monitors(display_file) {
+                tokio::time::sleep(RELOAD).await;
+            }
+            if ensure_new_outputs_placed(display_file) {
+                tokio::time::sleep(RELOAD).await;
+            }
+            sync_lid(display_file);
             if let Ok(emitter) = SignalEmitter::new(&conn, OBJECT_PATH) {
                 let _ = DisplayConfig::monitors_changed(&emitter).await;
             }
@@ -1062,6 +1510,77 @@ mod tests {
         map.insert(3, out("DP-1", 1920));
         assert_eq!(primary_id(&map, None, none), Some(1));
         assert_eq!(primary_id(&BTreeMap::new(), None, none), None);
+    }
+
+    #[test]
+    fn layout_follows_monitors_to_other_connectors() {
+        let m = |l: &[(&str, &str)]| -> Monitors {
+            l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
+        let saved = m(&[("DisplayPort-8", "X"), ("DisplayPort-9", "Y"), ("eDP-1", "P")]);
+        assert!(moved_monitors(&saved, &saved).is_empty());
+        // One gone, nothing moved.
+        assert!(moved_monitors(&saved, &m(&[("eDP-1", "P")])).is_empty());
+        // The dock's monitors got new numbers.
+        let new = m(&[("DisplayPort-10", "X"), ("DisplayPort-11", "Y"), ("eDP-1", "P")]);
+        let moved = moved_monitors(&saved, &new);
+        assert_eq!(moved["DisplayPort-8"], "DisplayPort-10");
+        assert_eq!(moved["DisplayPort-9"], "DisplayPort-11");
+        // They swapped.
+        let swapped = m(&[("DisplayPort-8", "Y"), ("DisplayPort-9", "X")]);
+        let moved = moved_monitors(&saved, &swapped);
+        assert_eq!(moved, m(&[("DisplayPort-8", "DisplayPort-9"), ("DisplayPort-9", "DisplayPort-8")]));
+        // X where Y was, and Y not there yet: their names never collide.
+        let moved = moved_monitors(&saved, &m(&[("DisplayPort-9", "X")]));
+        assert_eq!(moved, m(&[("DisplayPort-8", "DisplayPort-9"), ("DisplayPort-9", "DisplayPort-8")]));
+        // Another monitor in its place is not a move.
+        assert!(moved_monitors(&saved, &m(&[("DisplayPort-8", "Z")])).is_empty());
+
+        let yaml = "layouts:\n  default:\n    cards:\n    - card-id: 0\n      DisplayPort-8:\n        state: enabled\n      DisplayPort-9:\n        state: disabled\n";
+        let out = rename_in_display(yaml, &moved);
+        assert_eq!(
+            default_layout_outputs(&out).unwrap(),
+            [("DisplayPort-9".to_string(), true), ("DisplayPort-8".to_string(), false)]
+        );
+        let hdmi = m(&[("HDMI-A-1", "HDMI-A-2")]);
+        let xml = "<a><connector>HDMI-1</connector></a><b><connector>eDP-1</connector></b>";
+        assert_eq!(
+            rename_in_monitors_xml(xml, &hdmi),
+            "<a><connector>HDMI-2</connector></a><b><connector>eDP-1</connector></b>"
+        );
+    }
+
+    #[test]
+    fn closed_lid_leaves_the_other_monitors() {
+        let out = |name: &str, x: i32, y: i32, w: i32, h: i32| OutputState {
+            name: name.into(),
+            rect: Rect::new(x, y, w, h),
+            scale: 1.0,
+            refresh: 60.0,
+            width_mm: 0,
+            height_mm: 0,
+            orientation: 0,
+        };
+        let mut map = BTreeMap::new();
+        map.insert(1, out("eDP-1", 0, 0, 2880, 1800));
+        assert!(lid_closed_layout(&map, 1).is_none()); // the only one
+        map.insert(2, out("DisplayPort-9", 2880, 100, 2560, 1440));
+        map.insert(3, out("DisplayPort-8", 5440, 100, 2560, 1440));
+        let place = |c: &MonitorConfig| (c.connector.clone(), c.x, c.y, c.primary);
+        let (on, panels) = lid_closed_layout(&map, 3).unwrap();
+        assert_eq!(place(&on[0]), ("DisplayPort-9".into(), 0, 0, false));
+        assert_eq!(place(&on[1]), ("DisplayPort-8".into(), 2560, 0, true));
+        assert_eq!(panels.len(), 1);
+        // The panel was primary: the leftmost of the others is.
+        let (on, panels) = lid_closed_layout(&map, 1).unwrap();
+        assert!(on[0].primary && !on[1].primary);
+        // Kept from Settings with the lid closed: the panel to the right.
+        let kept = with_panel_on(on, &panels);
+        assert_eq!(place(&kept[2]), ("eDP-1".into(), 5120, 0, false));
+        assert_eq!(chosen_in(&kept).unwrap().1, "DisplayPort-9");
+        // Already off.
+        map.remove(&1);
+        assert!(lid_closed_layout(&map, 2).is_none());
     }
 
     #[test]
@@ -1151,40 +1670,51 @@ mod tests {
     }
 
     #[test]
-    fn kernel_connector_names() {
-        assert!(same_kernel_connector("DP-1", "DisplayPort-1"));
-        assert!(same_kernel_connector("eDP-1", "eDP-1"));
-        assert!(same_kernel_connector("HDMI-A-2", "HDMI-A-2"));
-        assert!(!same_kernel_connector("DP-2", "DisplayPort-1"));
+    fn mir_counts_ports_of_each_type() {
+        let card = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // A dock's monitors on a laptop with two ports of its own.
+        let names = mir_connector_names(&[
+            card(&["eDP-1", "HDMI-A-1", "DP-1", "DP-2", "Writeback-1", "DP-10", "DP-11"]),
+            card(&["DP-3", "HDMI-A-2"]),
+        ]);
+        assert_eq!(
+            names[0],
+            ["eDP-1", "HDMI-A-1", "DisplayPort-1", "DisplayPort-2", "Writeback-1", "DisplayPort-3", "DisplayPort-4"]
+        );
+        assert_eq!(names[1], ["DisplayPort-1-1", "HDMI-A-1-1"]);
+    }
+
+    #[test]
+    fn finds_the_connected_port() {
+        let c = |name: &str, mir: &str, status: &str| KernelConnector {
+            path: Default::default(),
+            card: "card1".into(),
+            name: name.into(),
+            mir: mir.into(),
+            id: None,
+            status: status.into(),
+        };
+        let all = [
+            c("DP-8", "DisplayPort-7", "disconnected"),
+            c("DP-10", "DisplayPort-8", "connected"),
+            c("DP-3", "DisplayPort-1-1", "connected"),
+        ];
+        let name = |mir: &str| find_connector(&all, mir).map(|c| c.name.as_str());
+        assert_eq!(name("DisplayPort-8"), Some("DP-10"));
+        assert_eq!(name("DisplayPort-1-1"), Some("DP-3"));
+        // Mir skipped the first card: the kernel's number still finds it.
+        assert_eq!(name("DisplayPort-3"), Some("DP-3"));
+        assert_eq!(name("DisplayPort-7"), None);
     }
 
     /// Run by hand on a real machine: prints what the kernel offers.
     #[test]
     #[ignore]
     fn live_kernel_modes() {
-        for e in std::fs::read_dir("/sys/class/drm").unwrap().flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some((_, c)) = n.split_once('-') {
-                let mir = match c.strip_prefix("DP-") {
-                    Some(i) => format!("DisplayPort-{i}"),
-                    None => c.to_string(),
-                };
-                println!("{n} ({mir}): {:?}", kernel_mode_rates(&mir));
-                if let Some((card, _)) = n.split_once('-') {
-                    let open = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(format!("/dev/dri/{card}"));
-                    println!("  open /dev/dri/{card} rw: {:?}", open.map(|_| ()));
-                    let id = std::fs::read_to_string(e.path().join("connector_id"))
-                        .ok()
-                        .and_then(|t| t.trim().parse::<u32>().ok());
-                    println!("  connector_id {id:?}, ioctl req {:#x}", getconnector_request());
-                    if let Some(id) = id {
-                        println!("  drm_modes: {:?}", drm_modes(card, id));
-                        println!("  last os error: {}", std::io::Error::last_os_error());
-                    }
-                }
+        for c in kernel_connectors() {
+            println!("{}-{} = {} ({})", c.card, c.name, c.mir, c.status);
+            if c.status != "disconnected" {
+                println!("  {:?}", kernel_mode_rates(&c.mir));
             }
         }
     }

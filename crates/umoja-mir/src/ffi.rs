@@ -534,6 +534,16 @@ pub extern "C" fn umoja_primary_output_id() -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn umoja_monitor_identities(lines: *const c_char) {
+    guard("monitor_identities", (), || {
+        if !lines.is_null() {
+            let lines = unsafe { CStr::from_ptr(lines) }.to_string_lossy();
+            crate::display_config::monitors_identified(&lines);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn umoja_output_remove(id: i32) {
     guard("output_remove", (), || {
         crate::display_config::output_removed(id)

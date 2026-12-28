@@ -22,6 +22,7 @@ mod input;
 mod input_capture;
 mod introspect;
 mod keymap;
+mod lid;
 mod media_keys;
 mod numlock;
 mod outputs;
@@ -71,6 +72,11 @@ fn main() {
     // screen too (the lightdm user's, i.e. the system defaults).
     input::start_watching();
     peripherals::start_watching();
+    if !greeter {
+        // Before Mir and the GNOME import read it.
+        display_config::restore_lid_open_layout(DISPLAY_CONFIG_FILE);
+    }
+    lid::start();
     if greeter {
         greeter::start_idle();
         display_config::start_greeter(DISPLAY_CONFIG_FILE);

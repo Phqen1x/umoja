@@ -230,6 +230,9 @@ void umoja_screenshot_window(UmojaRect rect);
 void umoja_output_update(int32_t id, char const* name, UmojaRect extents, float scale, double refresh, uint32_t width_mm,
                          uint32_t height_mm, uint32_t orientation);
 void umoja_output_remove(int32_t id);
+// The connected monitors that can be told apart, a line each: connector, tab,
+// vendor/model/serial (monitor_identity.cpp).
+void umoja_monitor_identities(char const* lines);
 void umoja_session_started(char const* wayland_display);
 
 // Scroll source classes for umoja_natural_scroll (peripherals.rs).

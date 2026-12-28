@@ -325,7 +325,13 @@ pub(crate) fn mir_port(kernel: &str) -> String {
 /// Seed per-panel HiDPI scales for a first session (no GNOME or Umoja
 /// layout yet), so a 4K laptop doesn't start at an unreadable 100%.
 pub(crate) fn default_hidpi_layout() -> Option<String> {
-    seed_layout(&umoja_common::hidpi::connected_panels())
+    let mut panels = umoja_common::hidpi::connected_panels();
+    for p in &mut panels {
+        if let Some(name) = crate::display_config::mir_name_of(&p.connector) {
+            p.connector = name;
+        }
+    }
+    seed_layout(&panels)
 }
 
 fn seed_layout(panels: &[umoja_common::hidpi::Panel]) -> Option<String> {

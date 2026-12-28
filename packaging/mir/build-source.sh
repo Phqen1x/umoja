@@ -49,4 +49,5 @@ dch --append "Xwayland: give a fullscreen window the resolution Xwayland emulate
 dch --append "Xwayland: set the X11 primary output from the shell's (mir_primary_output_hook), so games start on it and offer its resolutions."
 dch --append "Xwayland: go fullscreen on the monitor the client moved its window to."
 dch --append "Survive monitors and docks changing while a frame is being drawn (unplugging, or resuming from suspend on a dock), which could end the session."
+dch --append "Leave the other monitors on when one changes or a laptop's lid closes, instead of setting every one up again (a second of black)."
 echo "$PWD"

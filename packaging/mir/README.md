@@ -264,3 +264,8 @@ When the archive moves to a new Mir, bump `UPSTREAM` (and refresh the patch).
   CRTC the flip was scheduled on, a mutex guards the shared state, and an
   output whose CRTC, mode or connector went away is skipped instead of being
   fatal or a segfault.
+- `patches/3038_keep-unchanged-outputs-on.patch` (umoja37): closing or opening
+  a docked laptop's lid, or changing one monitor's mode, made every monitor go
+  black for about a second. The gbm-kms display rebuilt all its sinks for any
+  change, and dropping the framebuffer on screen makes the kernel turn that
+  output off. Sinks whose outputs scan out the same as before are now kept.

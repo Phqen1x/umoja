@@ -1,0 +1,447 @@
+Description: Leave the other outputs on when one output changes
+ Closing a laptop's lid while docked made every monitor go black for about a
+ second, though only the built-in panel was turned off (2026-12-28, amdgpu,
+ eDP and two DisplayPort monitors on a dock). So did opening it, and changing
+ one monitor's mode.
+ .
+ Display::configure_locked() rebuilt every DisplaySink whenever anything but
+ the orientation or scale of an output differed. A DisplaySink owns the
+ framebuffer on screen, and the kernel turns an output off when that
+ framebuffer is removed; it then takes a full mode set to come back.
+ .
+ Keep the DisplaySink, framebuffer and CRTC of each group of outputs that
+ scans out the same as before, and only tell it where it is now. Outputs
+ whose mode, power mode, format, connection or cloning changed are set up
+ again as before, and so is a monitor that was unplugged in the meantime.
+ .
+ Three of the new unit tests fail or crash without the change.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-28
+---
+diff --git a/src/platforms/gbm-kms/server/kms/display.cpp b/src/platforms/gbm-kms/server/kms/display.cpp
+index 53aa7ee..bfaba31 100644
+--- a/src/platforms/gbm-kms/server/kms/display.cpp
++++ b/src/platforms/gbm-kms/server/kms/display.cpp
+@@ -53,6 +53,8 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ 
++#include <optional>
++#include <set>
+ #include <stdexcept>
+ #include <algorithm>
+ #include <unordered_map>
+@@ -345,19 +347,125 @@ bool mgg::Display::apply_if_configuration_preserves_display_buffers(
+     return result;
+ }
+ 
++namespace
++{
++/// Whether an output shows the same framebuffers in both configurations. Where it is in the layout,
++/// its scale and its orientation don't change that, nor do the ID and name it goes by.
++bool scans_out_alike(mg::DisplayConfigurationOutput const& a, mg::DisplayConfigurationOutput const& b)
++{
++    auto alike = b;
++    alike.id = a.id;
++    alike.top_left = a.top_left;
++    alike.orientation = a.orientation;
++    alike.subpixel_arrangement = a.subpixel_arrangement;
++    alike.scale = a.scale;
++    alike.form_factor = a.form_factor;
++    alike.custom_logical_size = a.custom_logical_size;
++    return a.power_mode == b.power_mode && a.current_format == b.current_format && a == alike;
++}
++}
++
++auto mgg::Display::can_keep_sink(SinkSetup const& existing, SinkSetup const& wanted) const -> bool
++{
++    if (existing.area.size != wanted.area.size || existing.outputs.size() != wanted.outputs.size())
++        return false;
++
++    for (auto i = 0u; i != wanted.outputs.size(); ++i)
++    {
++        auto const& was = existing.outputs[i];
++        auto const& now = wanted.outputs[i];
++
++        if (was.kms_output != now.kms_output ||
++            !now.conf.connected ||
++            now.conf.power_mode != mir_power_mode_on ||
++            was.conf.top_left - existing.area.top_left != now.conf.top_left - wanted.area.top_left ||
++            !scans_out_alike(was.conf, now.conf))
++        {
++            return false;
++        }
++
++        /* The hardware may have changed since the sink was set up: a monitor that
++         * was unplugged and is back has to be set up again. */
++        bool unchanged_since = false;
++        current_display_configuration.for_each_output(
++            [&](DisplayConfigurationOutput const& current)
++            {
++                if (current_display_configuration.get_output_for(current.id) == now.kms_output)
++                    unchanged_since = scans_out_alike(current, now.conf);
++            });
++        if (!unchanged_since)
++            return false;
++    }
++
++    return true;
++}
++
+ void mgg::Display::configure_locked(
+     mgg::RealKMSDisplayConfiguration const& kms_conf,
+     std::lock_guard<std::mutex> const&)
+ {
+     // Treat the current_display_configuration as incompatible with itself,
+     // before it's fully constructed, to force proper initialization.
+-    bool const comp{
+-        (&kms_conf != &current_display_configuration) &&
+-        compatible(kms_conf, current_display_configuration)};
+-    std::vector<std::unique_ptr<DisplaySink>> display_buffers_new;
++    bool const initial{&kms_conf == &current_display_configuration};
++    bool const comp{!initial && compatible(kms_conf, current_display_configuration)};
++
++    std::vector<SinkSetup> wanted_setups;
++    std::vector<glm::mat2> transformations;
++
++    OverlappingOutputGrouping grouping{kms_conf};
++    grouping.for_each_group(
++        [&](OverlappingOutputGroup const& group)
++        {
++            SinkSetup setup{group.bounding_rectangle(), {}};
++            glm::mat2 transformation;
++
++            group.for_each_output(
++                [&](DisplayConfigurationOutput const& conf_output)
++                {
++                    setup.outputs.push_back(
++                        {current_display_configuration.get_output_for(conf_output.id), conf_output});
++
++                    /*
++                     * Presently OverlappingOutputGroup guarantees all grouped
++                     * outputs have the same transformation.
++                     */
++                    transformation = conf_output.transformation();
++                });
++
++            wanted_setups.push_back(std::move(setup));
++            transformations.push_back(transformation);
++        });
++
++    /*
++     * Where each new sink comes from: an existing one, or nowhere.
++     *
++     * Destroying a DisplaySink releases the framebuffer on screen, which makes
++     * the kernel turn the output off until the next (slow) mode set. So changing
++     * one output, such as turning off a laptop's panel when its lid closes, must
++     * leave the sinks of the others alone or every monitor goes black for a while.
++     */
++    std::vector<std::optional<size_t>> kept_from(wanted_setups.size());
++    std::set<KMSOutput const*> kept_outputs;
+ 
+     if (!comp)
+     {
++        if (!initial)
++        {
++            for (auto i = 0u; i != wanted_setups.size(); ++i)
++            {
++                for (auto j = 0u; j != sink_setups.size(); ++j)
++                {
++                    if (can_keep_sink(sink_setups[j], wanted_setups[i]))
++                    {
++                        kept_from[i] = j;
++                        for (auto const& output : wanted_setups[i].outputs)
++                            kept_outputs.insert(output.kms_output.get());
++                        break;
++                    }
++                }
++            }
++        }
++
+         /*
+          * Notice for a little while here we will have duplicate
+          * DisplayBuffers attached to each output, and the display_buffers_new
+@@ -369,74 +477,68 @@ void mgg::Display::configure_locked(
+         for (auto& db : display_sinks)
+             db->wait_for_page_flip();
+ 
+-        /* Reset the state of all outputs */
++        /* Reset the state of all outputs that change */
+         kms_conf.for_each_output(
+             [&](DisplayConfigurationOutput const& conf_output)
+             {
+                 auto kms_output = current_display_configuration.get_output_for(conf_output.id);
+                 kms_output->clear_cursor();
+-                kms_output->reset();
++                if (!kept_outputs.contains(kms_output.get()))
++                    kms_output->reset();
+             });
+     }
+ 
+     /* Set up used outputs */
+-    OverlappingOutputGrouping grouping{kms_conf};
+-    auto group_idx = 0;
+-
+-    grouping.for_each_group(
+-        [&](OverlappingOutputGroup const& group)
+-        {
+-            auto bounding_rect = group.bounding_rectangle();
+-            std::vector<std::shared_ptr<KMSOutput>> kms_outputs;
+-            glm::mat2 transformation;
+-            geom::Size current_mode_resolution;
++    std::vector<std::unique_ptr<DisplaySink>> display_buffers_new(wanted_setups.size());
+ 
+-            group.for_each_output(
+-                [&](DisplayConfigurationOutput const& conf_output)
+-                {
+-                    auto kms_output = current_display_configuration.get_output_for(conf_output.id);
+-
+-                    auto const mode_index = kms_conf.get_kms_mode_index(conf_output.id,
+-                                                                  conf_output.current_mode_index);
+-                    kms_output->configure(conf_output.top_left - bounding_rect.top_left, mode_index);
+-                    if (!comp)
+-                    {
+-                        kms_output->set_power_mode(conf_output.power_mode);
+-                        kms_output->set_gamma(conf_output.gamma);
+-                        kms_outputs.push_back(std::move(kms_output));
+-                    }
+-
+-                    /*
+-                     * Presently OverlappingOutputGroup guarantees all grouped
+-                     * outputs have the same transformation.
+-                     */
+-                    transformation = conf_output.transformation();
+-                    if (conf_output.current_mode_index < conf_output.modes.size())
+-                        current_mode_resolution = conf_output.modes[conf_output.current_mode_index].size;
+-                });
++    for (auto i = 0u; i != wanted_setups.size(); ++i)
++    {
++        auto const& setup = wanted_setups[i];
++        std::vector<std::shared_ptr<KMSOutput>> kms_outputs;
+ 
+-            if (comp)
+-            {
+-                display_sinks[group_idx++]->set_transformation(transformation,
+-                                                                 bounding_rect);
+-            }
+-            else
++        for (auto const& [kms_output, conf_output] : setup.outputs)
++        {
++            auto const mode_index = kms_conf.get_kms_mode_index(conf_output.id, conf_output.current_mode_index);
++            kms_output->configure(conf_output.top_left - setup.area.top_left, mode_index);
++            if (!comp)
+             {
+-                auto db = std::make_unique<DisplaySink>(
+-                    drm_fd,
+-                    gbm,
+-                    bypass_option,
+-                    listener,
+-                    kms_outputs,
+-                    bounding_rect,
+-                    transformation);
+-
+-                display_buffers_new.push_back(std::move(db));
++                kms_output->set_power_mode(conf_output.power_mode);
++                kms_output->set_gamma(conf_output.gamma);
++                kms_outputs.push_back(kms_output);
+             }
+-        });
++        }
++
++        if (comp)
++        {
++            display_sinks[i]->set_transformation(transformations[i], setup.area);
++        }
++        else if (!kept_from[i])
++        {
++            display_buffers_new[i] = std::make_unique<DisplaySink>(
++                drm_fd,
++                gbm,
++                bypass_option,
++                listener,
++                kms_outputs,
++                setup.area,
++                transformations[i]);
++        }
++    }
+ 
+     if (!comp)
++    {
++        /* Nothing below throws, so a failure above leaves the old sinks as they were */
++        for (auto i = 0u; i != wanted_setups.size(); ++i)
++        {
++            if (kept_from[i])
++            {
++                display_buffers_new[i] = std::move(display_sinks[*kept_from[i]]);
++                display_buffers_new[i]->set_transformation(transformations[i], wanted_setups[i].area);
++            }
++        }
+         display_sinks = std::move(display_buffers_new);
++    }
++    sink_setups = std::move(wanted_setups);
+ 
+     /* Store applied configuration */
+     current_display_configuration = kms_conf;
+diff --git a/src/platforms/gbm-kms/server/kms/display.h b/src/platforms/gbm-kms/server/kms/display.h
+index c367009..3b3aa3f 100644
+--- a/src/platforms/gbm-kms/server/kms/display.h
++++ b/src/platforms/gbm-kms/server/kms/display.h
+@@ -91,6 +91,22 @@ private:
+     mir::udev::Monitor monitor;
+     std::shared_ptr<KMSOutputContainer> const output_container;
+     std::vector<std::unique_ptr<DisplaySink>> display_sinks;
++
++    /// What a DisplaySink was set up for
++    struct SinkSetup
++    {
++        struct Output
++        {
++            std::shared_ptr<KMSOutput> kms_output;
++            DisplayConfigurationOutput conf;
++        };
++
++        geometry::Rectangle area;
++        std::vector<Output> outputs;
++    };
++    std::vector<SinkSetup> sink_setups; ///< In the order of display_sinks
++
++    auto can_keep_sink(SinkSetup const& existing, SinkSetup const& wanted) const -> bool;
+     mutable RealKMSDisplayConfiguration current_display_configuration;
+     mutable std::atomic<bool> dirty_configuration;
+ 
+diff --git a/tests/unit-tests/platforms/gbm-kms/kms/test_display_multi_monitor.cpp b/tests/unit-tests/platforms/gbm-kms/kms/test_display_multi_monitor.cpp
+index cf9c42d..4db6260 100644
+--- a/tests/unit-tests/platforms/gbm-kms/kms/test_display_multi_monitor.cpp
++++ b/tests/unit-tests/platforms/gbm-kms/kms/test_display_multi_monitor.cpp
+@@ -539,6 +539,130 @@ TEST_F(MesaDisplayMultiMonitorTest, configure_clears_unused_connected_outputs)
+     }
+ }
+ 
++namespace
++{
++/// Like closing a laptop's lid: the first output goes off and the others move up
++void turn_off_first_output(mg::DisplayConfiguration& conf)
++{
++    int index = 0;
++    int max_x = 0;
++    conf.for_each_output(
++        [&](mg::UserDisplayConfigurationOutput& output)
++        {
++            if (index++ == 0)
++            {
++                output.used = false;
++            }
++            else if (output.used)
++            {
++                output.top_left = geom::Point{max_x, 0};
++                max_x += output.modes[output.current_mode_index].size.width.as_int();
++            }
++        });
++}
++}
++
++TEST_F(MesaDisplayMultiMonitorTest, turning_an_output_off_leaves_the_others_on)
++{
++    using namespace testing;
++
++    setup_outputs(3, 0);
++    auto const display = create_display_side_by_side(create_platform());
++
++    auto const sinks = [&]
++        {
++            std::vector<mg::DisplaySink*> result;
++            display->for_each_display_sync_group([&](mg::DisplaySyncGroup& group)
++                { group.for_each_display_sink([&](mg::DisplaySink& sink) { result.push_back(&sink); }); });
++            return result;
++        };
++    auto const before = sinks();
++    ASSERT_THAT(before, SizeIs(3));
++
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    /* Releasing a framebuffer that's on screen turns its output off */
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(AtMost(1));
++    for (int i = 1; i < 3; i++)
++        EXPECT_CALL(mock_drm, drmModeSetCrtc(_, crtc_ids[i], _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeSetCrtc(_, crtc_ids[0], 0, 0, 0, nullptr, 0, nullptr)).Times(1);
++
++    auto conf = display->configuration();
++    turn_off_first_output(*conf);
++    display->configure(*conf);
++
++    EXPECT_THAT(sinks(), ElementsAre(before[1], before[2]));
++    EXPECT_THAT(before[1]->view_area(), Eq(geom::Rectangle{{0, 0}, {1920, 1080}}));
++    EXPECT_THAT(before[2]->view_area(), Eq(geom::Rectangle{{1920, 0}, {1920, 1080}}));
++
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(MesaDisplayMultiMonitorTest, turning_an_output_on_leaves_the_others_on)
++{
++    using namespace testing;
++
++    setup_outputs(3, 0);
++    auto const display = create_display_side_by_side(create_platform());
++    auto conf = display->configuration();
++    auto const all_on = conf->clone();
++    turn_off_first_output(*conf);
++    display->configure(*conf);
++
++    Mock::VerifyAndClearExpectations(&mock_drm);
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++    for (int i = 1; i < 3; i++)
++        EXPECT_CALL(mock_drm, drmModeSetCrtc(_, crtc_ids[i], _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeSetCrtc(_, crtc_ids[0], _, _, _, NotNull(), _, _)).Times(AtLeast(1));
++
++    display->configure(*all_on);
++
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(MesaDisplayMultiMonitorTest, changing_a_mode_sets_up_only_that_output)
++{
++    using namespace testing;
++
++    setup_outputs(2, 0);
++    auto const display = create_display_side_by_side(create_platform());
++
++    Mock::VerifyAndClearExpectations(&mock_drm);
++    EXPECT_CALL(mock_drm, drmModeSetCrtc(_, crtc_ids[0], _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeSetCrtc(_, crtc_ids[1], _, _, _, NotNull(), _, _)).Times(AtLeast(1));
++
++    auto conf = display->configuration();
++    int index = 0;
++    conf->for_each_output(
++        [&](mg::UserDisplayConfigurationOutput& output)
++        {
++            if (index++ == 1) output.current_mode_index = 2;
++        });
++    display->configure(*conf);
++
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(MesaDisplayMultiMonitorTest, an_output_that_was_off_is_set_up_again)
++{
++    using namespace testing;
++
++    setup_outputs(2, 0);
++    auto const display = create_display_side_by_side(create_platform());
++    auto conf = display->configuration();
++    auto const all_on = conf->clone();
++    turn_off_first_output(*conf);
++    display->configure(*conf);
++    display->configure(*all_on);
++
++    std::vector<mg::DisplaySink*> sinks;
++    display->for_each_display_sync_group([&](mg::DisplaySyncGroup& group)
++        { group.for_each_display_sink([&](mg::DisplaySink& sink) { sinks.push_back(&sink); }); });
++    ASSERT_THAT(sinks, SizeIs(2));
++    EXPECT_THAT(sinks[0]->view_area().top_left, Eq(geom::Point{0, 0}));
++    EXPECT_THAT(sinks[1]->view_area().top_left, Eq(geom::Point{1920, 0}));
++}
++
+ TEST_F(MesaDisplayMultiMonitorTest, resume_clears_unused_connected_outputs)
+ {
+     using namespace testing;

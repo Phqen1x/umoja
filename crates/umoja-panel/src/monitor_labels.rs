@@ -48,7 +48,14 @@ pub fn own_name() {
                             let key = entry.child_value(0).str()?.to_string();
                             let v = entry.child_value(1);
                             let v = v.as_variant().unwrap_or(v);
-                            Some((key, v.str()?.to_string()))
+                            // gnome-control-center sends the number as an int32; accept
+                            // strings too (other callers).
+                            let text = v
+                                .str()
+                                .map(str::to_string)
+                                .or_else(|| v.get::<i32>().map(|n| n.to_string()))
+                                .or_else(|| v.get::<u32>().map(|n| n.to_string()))?;
+                            Some((key, text))
                         })
                         .collect();
                     invocation.return_value(None);

@@ -159,6 +159,25 @@ fn kernel_modes(connector: &str) -> Vec<(u32, u32)> {
     sizes
 }
 
+/// Mir names connectors by DRM type ("DisplayPort-1"), sysfs by the kernel's
+/// short name ("DP-1").
+fn kernel_connector_name(mir: &str) -> String {
+    for (long, short) in [
+        ("DisplayPort-", "DP-"),
+        ("S-Video-", "SVIDEO-"),
+        ("9-pin DIN-", "DIN-"),
+    ] {
+        if let Some(n) = mir.strip_prefix(long) {
+            return format!("{short}{n}");
+        }
+    }
+    mir.to_string()
+}
+
+fn same_kernel_connector(sysfs: &str, mir: &str) -> bool {
+    sysfs == mir || sysfs == kernel_connector_name(mir)
+}
+
 /// Every mode of a connector with its refresh rate, preferred first. The
 /// rates come from the DRM connector (sysfs only has sizes); without access
 /// to it each size is listed once at 60 Hz.
@@ -171,7 +190,14 @@ fn kernel_mode_rates(connector: &str) -> Vec<(u32, u32, f64)> {
         let Some((card, conn)) = name.split_once('-') else {
             continue;
         };
-        if conn != connector {
+        if !same_kernel_connector(conn, connector) {
+            continue;
+        }
+        // Hybrid laptops have the same port name on both GPUs (DP-1 on the
+        // Intel and the NVIDIA card); only the connected one is the screen.
+        if std::fs::read_to_string(e.path().join("status"))
+            .is_ok_and(|s| s.trim() == "disconnected")
+        {
             continue;
         }
         let id = std::fs::read_to_string(e.path().join("connector_id"))
@@ -1113,6 +1139,30 @@ mod tests {
         assert!(ext.iter().any(|c| c.connector == "eDP-1" && !c.enabled));
         assert!(ext.iter().any(|c| c.connector == "DP-1" && c.enabled && c.primary));
         assert!(switch_configs(SWITCH_JOIN, &connectors[..1], &current, &modes).is_none());
+    }
+
+    #[test]
+    fn kernel_connector_names() {
+        assert!(same_kernel_connector("DP-1", "DisplayPort-1"));
+        assert!(same_kernel_connector("eDP-1", "eDP-1"));
+        assert!(same_kernel_connector("HDMI-A-2", "HDMI-A-2"));
+        assert!(!same_kernel_connector("DP-2", "DisplayPort-1"));
+    }
+
+    /// Run by hand on a real machine: prints what the kernel offers.
+    #[test]
+    #[ignore]
+    fn live_kernel_modes() {
+        for e in std::fs::read_dir("/sys/class/drm").unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let Some((_, c)) = n.split_once('-') {
+                let mir = match c.strip_prefix("DP-") {
+                    Some(i) => format!("DisplayPort-{i}"),
+                    None => c.to_string(),
+                };
+                println!("{n} ({mir}): {:?}", kernel_mode_rates(&mir));
+            }
+        }
     }
 
     #[test]

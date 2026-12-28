@@ -246,6 +246,14 @@ UmojaWindowManager* g_wm = nullptr;
 // of the fastest monitor (set as outputs come and go).
 std::atomic<int> g_slide_frame_us{16000};
 
+// Workspace slides step once per refresh of the fastest monitor (a fixed
+// 16 ms juddered on 120 and 144 Hz panels), within 240 to 50 Hz.
+void set_slide_pace(double hz) {
+    if (hz < 50) hz = 60;
+    if (hz > 240) hz = 240;
+    g_slide_frame_us.store(static_cast<int>(1'000'000.0 / hz), std::memory_order_relaxed);
+}
+
 int64_t steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
@@ -1508,8 +1516,6 @@ public:
     void advise_output_create(Output const& output) override {
         outputs[output.id()] = output.extents();
         output_names[output.id()] = output.name();
-        output_refresh[output.id()] = output.refresh_rate();
-        update_slide_pace();
         report(output);
         schedule_output_settle();
     }
@@ -1517,8 +1523,6 @@ public:
     void advise_output_update(Output const& updated, Output const&) override {
         outputs[updated.id()] = updated.extents();
         output_names[updated.id()] = updated.name();
-        output_refresh[updated.id()] = updated.refresh_rate();
-        update_slide_pace();
         report(updated);
         schedule_output_settle();
     }
@@ -1526,8 +1530,6 @@ public:
     void advise_output_delete(Output const& output) override {
         outputs.erase(output.id());
         output_names.erase(output.id());
-        output_refresh.erase(output.id());
-        update_slide_pace();
         umoja_output_remove(output.id());
         schedule_output_settle();
     }
@@ -1838,17 +1840,6 @@ public:
 
     std::map<Window, std::string> preferred_output;
     std::map<int, std::string> output_names;
-    std::map<int, double> output_refresh;
-
-    // Workspace slides step once per refresh of the fastest monitor (a
-    // fixed 16 ms juddered on 120 and 144 Hz panels), within 240 to 50 Hz.
-    void update_slide_pace() {
-        double hz = 0;
-        for (auto const& [id, r] : output_refresh) hz = std::max(hz, r);
-        if (hz < 50) hz = 60;
-        if (hz > 240) hz = 240;
-        g_slide_frame_us.store(static_cast<int>(1'000'000.0 / hz), std::memory_order_relaxed);
-    }
     bool rehoming = false;
 
     std::string output_key_at(geom::Point p) const {
@@ -4552,7 +4543,7 @@ extern "C" int umoja_mir_run(int argc, char const** argv, UmojaConfig const* con
 
     auto const idle = [](mir::Server& server) {
         umoja_idle_setup(server);
-        umoja_identity::install(server);
+        umoja_identity::install(server, set_slide_pace);
     };
     auto const input = [](mir::Server& server) { umoja_input_setup(server); };
     auto const capture = [](mir::Server& server) {

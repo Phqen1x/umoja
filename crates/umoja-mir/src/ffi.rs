@@ -543,6 +543,17 @@ pub extern "C" fn umoja_monitor_identities(lines: *const c_char) {
     })
 }
 
+/// The refresh rate a monitor runs at now.
+#[unsafe(no_mangle)]
+pub extern "C" fn umoja_output_refresh(name: *const c_char, hz: f64) {
+    guard("output_refresh", (), || {
+        if !name.is_null() {
+            let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+            crate::display_config::output_refresh_changed(&name, hz);
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn umoja_output_remove(id: i32) {
     guard("output_remove", (), || {

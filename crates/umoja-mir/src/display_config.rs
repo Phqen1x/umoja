@@ -67,6 +67,25 @@ pub fn output_updated(id: i32, state: OutputState) {
     }
 }
 
+/// A monitor's refresh rate, which can change with nothing else about it
+/// (shim/monitor_identity.cpp). A monitor not known yet comes with its rate.
+pub fn output_refresh_changed(name: &str, hz: f64) {
+    if set_refresh(&mut OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()), name, hz) {
+        changed();
+    }
+}
+
+/// True if that changed anything.
+fn set_refresh(map: &mut BTreeMap<i32, OutputState>, name: &str, hz: f64) -> bool {
+    match map.values_mut().find(|o| o.name == name) {
+        Some(o) if o.refresh != hz => {
+            o.refresh = hz;
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn output_removed(id: i32) {
     if OUTPUTS
         .lock()
@@ -1581,6 +1600,27 @@ mod tests {
         // Already off.
         map.remove(&1);
         assert!(lid_closed_layout(&map, 2).is_none());
+    }
+
+    #[test]
+    fn refresh_rate_changes_alone() {
+        let monitor = |name: &str| OutputState {
+            name: name.into(),
+            rect: Rect { x: 0, y: 0, w: 2560, h: 1440 },
+            scale: 1.0,
+            refresh: 59.95,
+            width_mm: 600,
+            height_mm: 330,
+            orientation: 0,
+        };
+        let mut map = BTreeMap::from([(1, monitor("DisplayPort-8")), (2, monitor("DisplayPort-9"))]);
+        assert!(set_refresh(&mut map, "DisplayPort-8", 119.99));
+        assert_eq!(map[&1].refresh, 119.99);
+        assert_eq!(map[&2].refresh, 59.95);
+        assert!(!set_refresh(&mut map, "DisplayPort-8", 119.99));
+        assert!(!set_refresh(&mut map, "DisplayPort-10", 119.99));
+        // What the next change in Settings writes for a monitor left alone.
+        assert_eq!(current_config(&map[&1], false).rate, 119.99);
     }
 
     #[test]

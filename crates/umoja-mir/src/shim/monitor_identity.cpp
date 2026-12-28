@@ -1,9 +1,12 @@
-// Which monitor is on which connector, from the EDID Mir has read.
+// Which monitor is on which connector, from the EDID Mir has read, and the
+// refresh rate each one runs at.
 //
 // A connector's name isn't enough to know a monitor again: a dock's monitors
 // can come back as DisplayPort-10 and -11 after being DisplayPort-8 and -9.
 // MirAL's Output has the name only, so this listens to Mir's own display
-// configuration.
+// configuration. MirAL also doesn't call advise_output_update() when only the
+// refresh rate changes: Settings went on showing the old rate, and wrote it
+// back with the next change.
 #include "monitor_identity.h"
 #include "umoja_shim.h"
 
@@ -13,6 +16,7 @@
 #include <mir/observer_registrar.h>
 #include <mir/server.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,7 +37,21 @@ std::string identity(mg::DisplayInfo const& info) {
     return id;
 }
 
+std::function<void(double)> tell_fastest;
+
+void read_refresh(mg::DisplayConfiguration const& config) {
+    double fastest = 0;
+    config.for_each_output([&](mg::DisplayConfigurationOutput const& o) {
+        if (!o.connected || !o.used || o.current_mode_index >= o.modes.size()) return;
+        auto const hz = o.modes[o.current_mode_index].vrefresh_hz;
+        fastest = std::max(fastest, hz);
+        umoja_output_refresh(o.name.c_str(), hz);
+    });
+    if (fastest > 0 && tell_fastest) tell_fastest(fastest);
+}
+
 void read(mg::DisplayConfiguration const& config) {
+    read_refresh(config);
     std::map<std::string, std::string> now;
     std::map<std::string, int> seen;
     config.for_each_output([&](mg::DisplayConfigurationOutput const& o) {
@@ -75,7 +93,8 @@ struct Observer : mg::DisplayConfigurationObserver {
 std::shared_ptr<Observer> observer;
 }
 
-void umoja_identity::install(mir::Server& server) {
+void umoja_identity::install(mir::Server& server, std::function<void(double)> fastest_refresh) {
+    tell_fastest = std::move(fastest_refresh);
     server.add_init_callback([&server] {
         observer = std::make_shared<Observer>();
         server.the_display_configuration_observer_registrar()->register_interest(observer, mir::immediate_executor);

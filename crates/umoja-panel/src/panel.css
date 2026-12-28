@@ -979,7 +979,7 @@ window.umoja-monitor-label {
   font-weight: bold;
   color: white;
   background: alpha(black, 0.7);
-  border-radius: 0 0 16px 0;
+  border-radius: 16px;
   padding: 12px 32px;
   min-width: 64px;
 }

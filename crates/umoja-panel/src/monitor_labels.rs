@@ -27,6 +27,9 @@ const XML: &str = r#"
   </interface>
 </node>"#;
 
+/// Space between a label and the screen edge, bar or dock.
+const MARGIN: i32 = 16;
+
 thread_local! {
     static LABELS: RefCell<Vec<gtk::Window>> = const { RefCell::new(Vec::new()) };
     static OWNER: RefCell<Option<(String, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
@@ -133,7 +136,11 @@ fn show(labels: &HashMap<String, String>) {
         window.set_monitor(&monitor);
         window.set_anchor(Edge::Top, true);
         window.set_anchor(Edge::Left, true);
-        window.set_exclusive_zone(-1);
+        // Clear of the top bar and dock, and off the edge, so that the whole
+        // rounded box shows.
+        window.set_exclusive_zone(0);
+        window.set_margin(Edge::Top, MARGIN);
+        window.set_margin(Edge::Left, MARGIN);
         let label = gtk::Label::new(Some(text));
         label.add_css_class("monitor-label");
         window.set_child(Some(&label));

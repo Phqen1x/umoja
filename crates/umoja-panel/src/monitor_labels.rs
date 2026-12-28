@@ -12,7 +12,7 @@ use gtk4 as gtk;
 use gtk::{gdk, glib};
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use umoja_common::{blur, monitors};
+use umoja_common::{blur, dbus, i18n, monitors};
 
 const BUS_NAME: &str = "org.gnome.Shell";
 const OBJECT_PATH: &str = "/org/gnome/Shell";
@@ -45,6 +45,8 @@ thread_local! {
     static LABELS: RefCell<Vec<gtk::Window>> = const { RefCell::new(Vec::new()) };
     /// What the labels on screen were made from.
     static SHOWN: RefCell<Shown> = const { RefCell::new(Vec::new()) };
+    /// The last labels Settings asked for, to bring back on returning to Displays.
+    static LAST: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
     static HIDE_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     static OWNER: RefCell<Option<(String, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
 }
@@ -54,6 +56,7 @@ pub fn own_name() {
         let info = gio::DBusNodeInfo::for_xml(XML).expect("valid XML");
         let iface = info.lookup_interface("org.gnome.Shell").expect("interface");
         let watch_conn = conn.clone();
+        recheck_on_window_changes(&conn);
         let res = conn
             .register_object(OBJECT_PATH, &iface)
             .method_call(move |_, sender, _, _, method, params, invocation| match method {
@@ -76,7 +79,17 @@ pub fn own_name() {
                         })
                         .collect();
                     invocation.return_value(None);
-                    show(&labels);
+                    let conn = watch_conn.clone();
+                    // Settings asks for labels whenever its window gets focus,
+                    // whatever page it is on; only Displays should show them.
+                    settings_elsewhere(&conn, move |elsewhere| {
+                        if elsewhere {
+                            hide();
+                        } else {
+                            show(&labels);
+                            LAST.with(|l| *l.borrow_mut() = Some(labels.clone()));
+                        }
+                    });
                     if let Some(sender) = sender {
                         watch_sender(&watch_conn, sender);
                     }
@@ -118,7 +131,10 @@ fn watch_sender(conn: &gio::DBusConnection, sender: &str) {
             sender,
             gio::BusNameWatcherFlags::NONE,
             |_, _, _| {},
-            |_, _| hide(),
+            |_, _| {
+                LAST.with(|l| *l.borrow_mut() = None);
+                hide();
+            },
         );
         // gio doesn't export the id's type by name, so keep how to undo it.
         *o = Some((sender.to_string(), Box::new(move || gio::bus_unwatch_name(id))));
@@ -200,6 +216,7 @@ fn hide_soon() {
     cancel_hide();
     let timer = glib::timeout_add_local_once(HIDE_DELAY, || {
         HIDE_TIMER.with(|t| t.borrow_mut().take());
+        LAST.with(|l| *l.borrow_mut() = None);
         hide();
     });
     HIDE_TIMER.with(|t| *t.borrow_mut() = Some(timer));
@@ -211,4 +228,80 @@ fn hide() {
     for w in LABELS.with(|l| std::mem::take(&mut *l.borrow_mut())) {
         w.close();
     }
+}
+
+/// Whether the focused window is Settings showing a page other than
+/// Displays. `rows` are `(id, app_id, title, x, y, w, h, flags)` from
+/// `GetWindowsMru`. A bare "Settings" title can't be told apart, so it counts
+/// as Displays.
+type Row = (u64, String, String, i32, i32, i32, i32, u32);
+
+fn on_other_page(rows: &[Row]) -> bool {
+    const FOCUSED: u32 = 1;
+    let Some(row) = rows.iter().find(|r| r.7 & FOCUSED != 0) else {
+        return false;
+    };
+    let app = row.1.to_lowercase();
+    if !(app.contains("gnome-control-center") || app.contains("org.gnome.settings")) {
+        return false;
+    }
+    let title = &row.2;
+    !(title.is_empty()
+        || title.contains(&i18n::control_center("Displays"))
+        || *title == i18n::control_center("Settings"))
+}
+
+fn settings_elsewhere(conn: &gio::DBusConnection, done: impl FnOnce(bool) + 'static) {
+    let done = std::cell::Cell::new(Some(done));
+    conn.call(
+        Some(dbus::COMPOSITOR_BUS_NAME),
+        dbus::COMPOSITOR_OBJECT_PATH,
+        dbus::COMPOSITOR_INTERFACE,
+        "GetWindowsMru",
+        None,
+        Some(glib::VariantTy::new("(a(tssiiiiu))").unwrap()),
+        gio::DBusCallFlags::NONE,
+        500,
+        gio::Cancellable::NONE,
+        move |res| {
+            let rows = res
+                .ok()
+                .and_then(|v| v.get::<(Vec<Row>,)>())
+                .map(|(r,)| r)
+                .unwrap_or_default();
+            if let Some(d) = done.take() {
+                d(on_other_page(&rows));
+            }
+        },
+    );
+}
+
+/// Switching Settings pages changes its window title: hide the labels when
+/// leaving Displays and bring them back on returning.
+fn recheck_on_window_changes(conn: &gio::DBusConnection) {
+    let c = conn.clone();
+    conn.signal_subscribe(
+        Some(dbus::COMPOSITOR_BUS_NAME),
+        Some(dbus::COMPOSITOR_INTERFACE),
+        Some("WindowsChanged"),
+        Some(dbus::COMPOSITOR_OBJECT_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, _| {
+            if LAST.with(|l| l.borrow().is_none()) {
+                return;
+            }
+            settings_elsewhere(&c, |elsewhere| {
+                let shown = LABELS.with(|l| !l.borrow().is_empty());
+                if elsewhere && shown {
+                    hide();
+                } else if !elsewhere
+                    && !shown
+                    && let Some(labels) = LAST.with(|l| l.borrow().clone())
+                {
+                    show(&labels);
+                }
+            });
+        },
+    );
 }

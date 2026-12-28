@@ -1169,6 +1169,14 @@ mod tests {
                         .write(true)
                         .open(format!("/dev/dri/{card}"));
                     println!("  open /dev/dri/{card} rw: {:?}", open.map(|_| ()));
+                    let id = std::fs::read_to_string(e.path().join("connector_id"))
+                        .ok()
+                        .and_then(|t| t.trim().parse::<u32>().ok());
+                    println!("  connector_id {id:?}, ioctl req {:#x}", getconnector_request());
+                    if let Some(id) = id {
+                        println!("  drm_modes: {:?}", drm_modes(card, id));
+                        println!("  last os error: {}", std::io::Error::last_os_error());
+                    }
                 }
             }
         }

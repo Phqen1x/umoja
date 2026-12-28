@@ -257,3 +257,10 @@ When the archive moves to a new Mir, bump `UPSTREAM` (and refresh the patch).
   goes fullscreen on the monitor the client moved it to, not the one it was
   first placed or maximized on. Needed with 3035: games now ask for the
   primary monitor.
+- `patches/3037_kms-hotplug-while-drawing.patch` (umoja36): resuming on a
+  dock ended the session ("Output eDP-1 has no associated CRTC to wait on").
+  A hotplug refreshes each output's connector and CRTC on the main loop while
+  its compositor thread may be waiting for a page flip. The wait now uses the
+  CRTC the flip was scheduled on, a mutex guards the shared state, and an
+  output whose CRTC, mode or connector went away is skipped instead of being
+  fatal or a segfault.

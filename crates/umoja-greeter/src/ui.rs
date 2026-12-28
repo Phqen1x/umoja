@@ -288,17 +288,22 @@ pub fn build(app: &adw::Application, greeter: Greeter) {
         window.set_default_size(g.width(), g.height());
     }
     window.set_decorated(false);
-    match login_and_other_monitors() {
-        Some((login, others)) if !others.is_empty() => {
-            // Like GDM: the login card on the built-in panel, the same
-            // wallpaper on every other screen.
-            for mon in others {
-                wallpaper_on(app, &window, &mon);
-            }
-            window.fullscreen_on_monitor(&login);
-            follow_monitor(window.upcast_ref(), &login);
-        }
-        _ => window.fullscreen(),
+    window.fullscreen();
+    let screens = Rc::new(Screens {
+        app: app.clone(),
+        window: window.clone(),
+        login: RefCell::default(),
+        wallpapers: RefCell::default(),
+    });
+    screens.arrange();
+    if let Some(display) = gtk::gdk::Display::default() {
+        display.monitors().connect_items_changed(move |_, _, _, _| {
+            // Once all of them are where they are going to be: a wallpaper
+            // opened before that stays where its screen was.
+            let screens = screens.clone();
+            let settle = std::time::Duration::from_millis(400);
+            glib::timeout_add_local_once(settle, move || screens.arrange());
+        });
     }
     // Name a pointer explicitly rather than inherit the bare X root
     // window's on the X11 fallback.
@@ -327,6 +332,57 @@ pub fn build(app: &adw::Application, greeter: Greeter) {
     window.present();
 }
 
+/// Which screen has what. Like GDM: the login card on the built-in panel, the
+/// same wallpaper on every other screen.
+struct Screens {
+    app: adw::Application,
+    window: adw::ApplicationWindow,
+    /// The monitor with the login card.
+    login: RefCell<Option<gtk::gdk::Monitor>>,
+    wallpapers: RefCell<Vec<(gtk::gdk::Monitor, gtk::Window)>>,
+}
+
+impl Screens {
+    /// At start, and when monitors come and go: closing a docked laptop's lid
+    /// takes the panel away, and the card has to move to another screen.
+    fn arrange(self: &Rc<Self>) {
+        let Some((login, others)) = login_and_other_monitors() else {
+            return;
+        };
+        self.wallpapers.borrow_mut().retain(|(m, w)| {
+            let keep = others.contains(m);
+            if !keep {
+                w.destroy();
+            }
+            keep
+        });
+        for mon in others.iter() {
+            if !self.wallpapers.borrow().iter().any(|(m, _)| m == mon) {
+                let w = wallpaper_on(&self.app, &self.window, mon);
+                self.wallpapers.borrow_mut().push((mon.clone(), w));
+            }
+        }
+        let known = self.login.borrow().is_some();
+        if self.login.borrow().as_ref() == Some(&login) || (!known && others.is_empty()) {
+            // Where it is, or the only screen: fullscreen already.
+            self.login.replace(Some(login));
+            return;
+        }
+        self.window.fullscreen_on_monitor(&login);
+        // Follow it when the screens are rearranged, for as long as it has
+        // the card.
+        let weak = Rc::downgrade(self);
+        login.connect_geometry_notify(move |mon| {
+            if let Some(s) = weak.upgrade()
+                && s.login.borrow().as_ref() == Some(mon)
+            {
+                s.window.fullscreen_on_monitor(mon);
+            }
+        });
+        self.login.replace(Some(login));
+    }
+}
+
 /// The wallpaper alone on `monitor`: a background layer surface
 /// filling the screen (a fullscreen toplevel there didn't always end up
 /// covering it), or a fullscreen window without layer shell.
@@ -334,7 +390,7 @@ fn wallpaper_on(
     app: &adw::Application,
     main: &adw::ApplicationWindow,
     monitor: &gtk::gdk::Monitor,
-) {
+) -> gtk::Window {
     use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
     let w = gtk::Window::builder()
         .application(app)
@@ -368,6 +424,7 @@ fn wallpaper_on(
         });
     }
     w.present();
+    w
 }
 
 /// Keep a fullscreen window on its monitor when the screens are rearranged

@@ -5,9 +5,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Duration;
 
 use gio::prelude::*;
 use gtk4 as gtk;
+use gtk::{gdk, glib};
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use umoja_common::{blur, monitors};
@@ -27,8 +29,23 @@ const XML: &str = r#"
   </interface>
 </node>"#;
 
+/// Space between a label and the screen edge, bar or dock.
+const MARGIN: i32 = 16;
+
+/// How long labels outlive a request to hide them. Settings hides them when
+/// its window stops being active and shows them when it is active again, which
+/// is both at once whenever one of its drop-downs opens: without a delay the
+/// labels flashed on every screen, and windows came and went under the menu.
+const HIDE_DELAY: Duration = Duration::from_millis(250);
+
+/// Connector, text, and the monitor's object and place, in connector order.
+type Shown = Vec<(String, String, gdk::Monitor, gdk::Rectangle)>;
+
 thread_local! {
     static LABELS: RefCell<Vec<gtk::Window>> = const { RefCell::new(Vec::new()) };
+    /// What the labels on screen were made from.
+    static SHOWN: RefCell<Shown> = const { RefCell::new(Vec::new()) };
+    static HIDE_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     static OWNER: RefCell<Option<(String, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
 }
 
@@ -66,7 +83,7 @@ pub fn own_name() {
                 }
                 "HideMonitorLabels" => {
                     invocation.return_value(None);
-                    hide();
+                    hide_soon();
                 }
                 _ => invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method),
             })
@@ -108,16 +125,32 @@ fn watch_sender(conn: &gio::DBusConnection, sender: &str) {
     });
 }
 
+/// The labels to show, for the monitors that are there.
+fn wanted(labels: &HashMap<String, String>) -> Shown {
+    let mut wanted: Shown = labels
+        .iter()
+        .filter_map(|(connector, text)| {
+            let monitor = monitors::by_connector(connector)?;
+            let place = monitor.geometry();
+            Some((connector.clone(), text.clone(), monitor, place))
+        })
+        .collect();
+    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+    wanted
+}
+
 fn show(labels: &HashMap<String, String>) {
+    cancel_hide();
+    let wanted = wanted(labels);
+    if !wanted.is_empty() && SHOWN.with(|s| *s.borrow() == wanted) {
+        return;
+    }
     hide();
     let Some(app) = gio::Application::default().and_then(|a| a.downcast::<gtk::Application>().ok())
     else {
         return;
     };
-    for (connector, text) in labels {
-        let Some(monitor) = monitors::by_connector(connector) else {
-            continue;
-        };
+    for (_, text, monitor, _) in &wanted {
         let window = gtk::Window::builder()
             .application(&app)
             .css_classes(["umoja-monitor-label"])
@@ -130,10 +163,14 @@ fn show(labels: &HashMap<String, String>) {
         window.set_namespace("umoja-monitor-label");
         blur::blur_behind(&window);
         window.set_keyboard_mode(KeyboardMode::None);
-        window.set_monitor(&monitor);
+        window.set_monitor(monitor);
         window.set_anchor(Edge::Top, true);
         window.set_anchor(Edge::Left, true);
-        window.set_exclusive_zone(-1);
+        // Clear of the top bar and dock, and off the edge, so that the whole
+        // rounded box shows.
+        window.set_exclusive_zone(0);
+        window.set_margin(Edge::Top, MARGIN);
+        window.set_margin(Edge::Left, MARGIN);
         let label = gtk::Label::new(Some(text));
         label.add_css_class("monitor-label");
         window.set_child(Some(&label));
@@ -150,9 +187,27 @@ fn show(labels: &HashMap<String, String>) {
         window.present();
         LABELS.with(|l| l.borrow_mut().push(window));
     }
+    SHOWN.with(|s| *s.borrow_mut() = wanted);
+}
+
+fn cancel_hide() {
+    if let Some(timer) = HIDE_TIMER.with(|t| t.borrow_mut().take()) {
+        timer.remove();
+    }
+}
+
+fn hide_soon() {
+    cancel_hide();
+    let timer = glib::timeout_add_local_once(HIDE_DELAY, || {
+        HIDE_TIMER.with(|t| t.borrow_mut().take());
+        hide();
+    });
+    HIDE_TIMER.with(|t| *t.borrow_mut() = Some(timer));
 }
 
 fn hide() {
+    cancel_hide();
+    SHOWN.with(|s| s.borrow_mut().clear());
     for w in LABELS.with(|l| std::mem::take(&mut *l.borrow_mut())) {
         w.close();
     }

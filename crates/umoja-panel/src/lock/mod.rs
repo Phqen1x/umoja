@@ -25,14 +25,18 @@ use std::rc::Rc;
 use umoja_common::{gsettings as gs, i18n};
 
 const SCREENSAVER: &str = "org.gnome.desktop.screensaver";
+/// How long monitors take to settle after one comes or goes.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[derive(Default)]
 pub struct Locker {
     instance: RefCell<Option<session_lock::Instance>>,
     windows: RefCell<Vec<(gdk::Monitor, gtk::Window)>>,
     monitors_handler: RefCell<Option<glib::SignalHandlerId>>,
-    /// The unlock prompt's widgets, on the first monitor's lock surface.
+    /// The unlock prompt's widgets, and the monitor whose lock surface has
+    /// them.
     ui: RefCell<Option<PromptUi>>,
+    prompt_on: RefCell<Option<gdk::Monitor>>,
     fingerprint: RefCell<Option<Rc<fingerprint::Fingerprint>>>,
     /// Holds suspend back until the lock screen is up (login::inhibit_sleep).
     sleep_inhibitor: RefCell<Option<std::os::fd::OwnedFd>>,
@@ -145,6 +149,7 @@ impl Locker {
         }
         *self.instance.borrow_mut() = Some(instance);
         self.cover_monitors();
+        self.ensure_prompt();
         self.start_fingerprint();
 
         // Monitors plugged in while locked get a lock surface too.
@@ -154,6 +159,15 @@ impl Locker {
                 if let Some(l) = weak.upgrade() {
                     l.cover_monitors();
                 }
+                // The prompt may have to move, but not before the other
+                // monitors are where they are going to be: a window changed
+                // in the middle of that isn't drawn again.
+                let weak = weak.clone();
+                glib::timeout_add_local_once(SETTLE, move || {
+                    if let Some(l) = weak.upgrade() {
+                        l.ensure_prompt();
+                    }
+                });
             });
             *self.monitors_handler.borrow_mut() = Some(id);
         }
@@ -168,31 +182,86 @@ impl Locker {
             return;
         };
         let monitors = display.monitors();
+        let listed: Vec<gdk::Monitor> = monitors.iter::<gdk::Monitor>().flatten().collect();
         let mut windows = self.windows.borrow_mut();
         windows.retain(|(m, w)| {
-            let alive = m.is_valid();
+            // A monitor that has just left the list may not be invalid yet.
+            let alive = m.is_valid() && listed.contains(m);
             if !alive {
                 w.destroy();
             }
             alive
         });
-        for i in 0..monitors.n_items() {
-            let Some(monitor) = monitors.item(i).and_downcast::<gdk::Monitor>() else {
-                continue;
-            };
+        for monitor in listed {
             if windows.iter().any(|(m, _)| *m == monitor) {
                 continue;
             }
-            // The unlock prompt goes on the first monitor, like gnome-shell's
-            // primary; the others just show the curtain.
-            let (window, ui) = lock_window(windows.is_empty());
-            if ui.is_some() {
-                *self.ui.borrow_mut() = ui;
-            }
+            let window = lock_window();
             instance.assign_window_to_monitor(&window, &monitor);
             window.present();
             windows.push((monitor, window));
         }
+    }
+
+    /// The unlock prompt goes on the primary monitor, as in gnome-shell; the
+    /// others just show the curtain. When its monitor goes (unplugged, or a
+    /// laptop panel whose lid was closed) another gets it, or there would be
+    /// nowhere to type the password.
+    fn ensure_prompt(&self) {
+        let windows = self.windows.borrow();
+        if windows.iter().any(|(m, _)| Some(m) == self.prompt_on.borrow().as_ref()) {
+            return;
+        }
+        let primary = umoja_common::monitors::primary();
+        if let Some((monitor, window)) =
+            windows.iter().find(|(m, _)| Some(m) == primary.as_ref()).or(windows.first())
+        {
+            self.put_prompt(monitor, window);
+        }
+    }
+
+    /// Put the unlock prompt in this lock window, with what the last one had.
+    fn put_prompt(&self, monitor: &gdk::Monitor, window: &gtk::Window) {
+        let ui = add_prompt(window);
+        if let Some(old) = self.ui.borrow_mut().replace(ui.clone()) {
+            // Fingerprint hints come only when the reader's state changes.
+            ui.hint_label.set_label(&old.hint_label.label());
+            ui.hint.set_visible(old.hint.get_visible());
+            ui.curtain_hint.set_label(&old.curtain_hint.label());
+            ui.entry.set_text(&old.entry.text());
+        }
+        *self.prompt_on.borrow_mut() = Some(monitor.clone());
+    }
+
+    /// A key or click in a lock window: show the prompt there, bringing it
+    /// from another monitor if need be, as that is where the keyboard is.
+    /// True if it wasn't showing.
+    fn lift_curtain(&self, window: &gtk::Window) -> bool {
+        let windows = self.windows.borrow();
+        let Some((monitor, _)) = windows.iter().find(|(_, w)| w == window) else {
+            return false;
+        };
+        let before = self.prompt_on.borrow().clone();
+        if before.as_ref() != Some(monitor) {
+            // Not while a password is being checked.
+            if self.ui.borrow().as_ref().is_some_and(|ui| !ui.entry.get_sensitive()) {
+                return false;
+            }
+            self.put_prompt(monitor, window);
+            if let Some((_, old)) = windows.iter().find(|(m, _)| Some(m) == before.as_ref()) {
+                show_curtain(old);
+            }
+        }
+        let Some(ui) = self.ui.borrow().clone() else {
+            return false;
+        };
+        if ui.stack.visible_child_name().as_deref() == Some("prompt") {
+            return false;
+        }
+        ui.stack.set_visible_child_name("prompt");
+        ui.entry.grab_focus();
+        self.rearm_fingerprint();
+        true
     }
 
     fn start_fingerprint(&self) {
@@ -261,6 +330,7 @@ impl Locker {
             fp.stop();
         }
         self.ui.borrow_mut().take();
+        self.prompt_on.borrow_mut().take();
         if let (Some(id), Some(display)) = (
             self.monitors_handler.borrow_mut().take(),
             gdk::Display::default(),
@@ -273,8 +343,55 @@ impl Locker {
     }
 }
 
-fn lock_window(with_prompt: bool) -> (gtk::Window, Option<PromptUi>) {
+fn lock_window() -> gtk::Window {
     let window = gtk::Window::builder().css_classes(["umoja-lock"]).build();
+    show_curtain(&window);
+
+    // Any key or click lifts the curtain; the key that did it is typed
+    // into the password field rather than lost.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let window = window.downgrade();
+        move |_, key, _, _| {
+            let Some(window) = window.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let lifted = locker().lift_curtain(&window);
+            let Some(ui) = locker().ui.borrow().clone() else {
+                return glib::Propagation::Proceed;
+            };
+            if !lifted {
+                if key == gdk::Key::Escape {
+                    ui.entry.set_text("");
+                    ui.stack.set_visible_child_name("clock");
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+            if let Some(c) = key.to_unicode().filter(|c| !c.is_control()) {
+                ui.entry.set_text(&format!("{}{c}", ui.entry.text()));
+                ui.entry.set_position(-1);
+            }
+            glib::Propagation::Stop
+        }
+    });
+    window.add_controller(keys);
+    let click = gtk::GestureClick::new();
+    click.connect_pressed({
+        let window = window.downgrade();
+        move |_, _, _, _| {
+            if let Some(window) = window.upgrade() {
+                locker().lift_curtain(&window);
+            }
+        }
+    });
+    window.add_controller(click);
+    window
+}
+
+/// Fill a lock window with the wallpaper and the clock.
+fn show_curtain(window: &gtk::Window) -> (gtk::Stack, gtk::Label) {
     let overlay = gtk::Overlay::new();
     let backdrop = backdrop::Backdrop::new(36.0);
     let wallpaper =
@@ -290,60 +407,22 @@ fn lock_window(with_prompt: bool) -> (gtk::Window, Option<PromptUi>) {
     stack.add_named(&curtain, Some("clock"));
     overlay.add_overlay(&stack);
     window.set_child(Some(&overlay));
+    (stack, curtain_hint)
+}
 
-    if !with_prompt {
-        return (window, None);
-    }
+/// Give a lock window the unlock prompt, behind the clock.
+fn add_prompt(window: &gtk::Window) -> PromptUi {
+    let (stack, curtain_hint) = show_curtain(window);
     let (prompt, entry, message, (hint, hint_label)) = prompt();
     stack.add_named(&prompt, Some("prompt"));
-    let ui = PromptUi {
-        stack: stack.clone(),
-        entry: entry.clone(),
+    PromptUi {
+        stack,
+        entry,
         message,
         hint,
         hint_label,
         curtain_hint,
-    };
-
-    // Any key or click lifts the curtain; the key that did it is typed
-    // into the password field rather than lost.
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let (stack, entry) = (stack.clone(), entry.clone());
-        move |_, key, _, _| {
-            if stack.visible_child_name().as_deref() == Some("prompt") {
-                if key == gdk::Key::Escape {
-                    entry.set_text("");
-                    stack.set_visible_child_name("clock");
-                    return glib::Propagation::Stop;
-                }
-                return glib::Propagation::Proceed;
-            }
-            stack.set_visible_child_name("prompt");
-            entry.grab_focus();
-            locker().rearm_fingerprint();
-            if let Some(c) = key.to_unicode().filter(|c| !c.is_control()) {
-                entry.set_text(&c.to_string());
-                entry.set_position(-1);
-            }
-            glib::Propagation::Stop
-        }
-    });
-    window.add_controller(keys);
-    let click = gtk::GestureClick::new();
-    click.connect_pressed({
-        let (stack, entry) = (stack.clone(), entry.clone());
-        move |_, _, _, _| {
-            if stack.visible_child_name().as_deref() == Some("clock") {
-                stack.set_visible_child_name("prompt");
-                entry.grab_focus();
-                locker().rearm_fingerprint();
-            }
-        }
-    });
-    window.add_controller(click);
-    (window, Some(ui))
+    }
 }
 
 /// Big time and date, gnome-shell's lock screen "curtain".

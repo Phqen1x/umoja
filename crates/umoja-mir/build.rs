@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/shim/remote_input.cpp");
     println!("cargo:rerun-if-changed=src/shim/eis.cpp");
     println!("cargo:rerun-if-changed=src/shim/input_config.cpp");
+    println!("cargo:rerun-if-changed=src/shim/monitor_identity.cpp");
+    println!("cargo:rerun-if-changed=src/shim/monitor_identity.h");
     println!("cargo:rerun-if-changed=src/shim/umoja_shim.h");
     println!("cargo:rerun-if-changed=src/shim/session_management.cpp");
     println!("cargo:rerun-if-changed=src/shim/session_management.h");
@@ -106,6 +108,7 @@ fn main() {
         .file("src/shim/umoja_shim.cpp")
         .file("src/shim/natural_scroll.cpp")
         .file("src/shim/idle.cpp")
+        .file("src/shim/monitor_identity.cpp")
         .file("src/shim/capture.cpp")
         .file("src/shim/screencast.cpp")
         .file("src/shim/remote_input.cpp")

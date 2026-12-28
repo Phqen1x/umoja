@@ -8,6 +8,7 @@
 // unit-tested without a running compositor.
 
 #include "umoja_shim.h"
+#include "monitor_identity.h"
 #include "session_management.h"
 #include "surface_effects.h"
 #include "wm_protocols.h"
@@ -244,6 +245,14 @@ UmojaWindowManager* g_wm = nullptr;
 // Time between frames of a workspace slide, in microseconds: one refresh
 // of the fastest monitor (set as outputs come and go).
 std::atomic<int> g_slide_frame_us{16000};
+
+// Workspace slides step once per refresh of the fastest monitor (a fixed
+// 16 ms juddered on 120 and 144 Hz panels), within 240 to 50 Hz.
+void set_slide_pace(double hz) {
+    if (hz < 50) hz = 60;
+    if (hz > 240) hz = 240;
+    g_slide_frame_us.store(static_cast<int>(1'000'000.0 / hz), std::memory_order_relaxed);
+}
 
 int64_t steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1507,8 +1516,6 @@ public:
     void advise_output_create(Output const& output) override {
         outputs[output.id()] = output.extents();
         output_names[output.id()] = output.name();
-        output_refresh[output.id()] = output.refresh_rate();
-        update_slide_pace();
         report(output);
         schedule_output_settle();
     }
@@ -1516,8 +1523,6 @@ public:
     void advise_output_update(Output const& updated, Output const&) override {
         outputs[updated.id()] = updated.extents();
         output_names[updated.id()] = updated.name();
-        output_refresh[updated.id()] = updated.refresh_rate();
-        update_slide_pace();
         report(updated);
         schedule_output_settle();
     }
@@ -1525,8 +1530,6 @@ public:
     void advise_output_delete(Output const& output) override {
         outputs.erase(output.id());
         output_names.erase(output.id());
-        output_refresh.erase(output.id());
-        update_slide_pace();
         umoja_output_remove(output.id());
         schedule_output_settle();
     }
@@ -1547,7 +1550,7 @@ public:
     // the layout is the one windows were placed for, so nothing moves then
     // either. Layer surfaces are another matter: see reattach_shell_surfaces.
 
-    // Output connector name -> extents, as windows were last placed for.
+    // Monitor (output_key) -> extents, as windows were last placed for.
     std::map<std::string, geom::Rectangle> settled_layout;
 
     struct Away {
@@ -1582,9 +1585,14 @@ public:
         }).detach();
     }
 
+    // The monitor itself where it can be told apart, as a dock's monitors may
+    // come back on connectors with other names; else its connector.
     std::string output_key(int id) const {
         auto const it = output_names.find(id);
-        if (it != output_names.end() && !it->second.empty()) return it->second;
+        if (it != output_names.end() && !it->second.empty()) {
+            auto const monitor = umoja_identity::of(it->second);
+            return monitor.empty() ? it->second : monitor;
+        }
         return "#" + std::to_string(id);
     }
 
@@ -1827,28 +1835,16 @@ public:
     // mutter's window->preferred_logical_monitor: the monitor a window was
     // opened on or last moved to. Taking a monitor away doesn't change it,
     // so when that monitor comes back (meta_window_update_for_monitors_changed)
-    // its windows move back to it (settle_outputs). Kept by connector name,
-    // as Mir may number a returning output differently.
+    // its windows move back to it (settle_outputs). Kept by output_key, as
+    // Mir may number and name a returning output differently.
 
     std::map<Window, std::string> preferred_output;
     std::map<int, std::string> output_names;
-    std::map<int, double> output_refresh;
-
-    // Workspace slides step once per refresh of the fastest monitor (a
-    // fixed 16 ms juddered on 120 and 144 Hz panels), within 240 to 50 Hz.
-    void update_slide_pace() {
-        double hz = 0;
-        for (auto const& [id, r] : output_refresh) hz = std::max(hz, r);
-        if (hz < 50) hz = 60;
-        if (hz > 240) hz = 240;
-        g_slide_frame_us.store(static_cast<int>(1'000'000.0 / hz), std::memory_order_relaxed);
-    }
     bool rehoming = false;
 
-    std::string output_name_at(geom::Point p) const {
+    std::string output_key_at(geom::Point p) const {
         for (auto const& [id, r] : outputs)
-            if (r.contains(p))
-                if (auto const it = output_names.find(id); it != output_names.end()) return it->second;
+            if (r.contains(p)) return output_key(id);
         return {};
     }
 
@@ -1858,7 +1854,7 @@ public:
 
     void remember_monitor(Window const& w) {
         if (!all_windows.count(w)) return;
-        auto const name = output_name_at(centre_of(w));
+        auto const name = output_key_at(centre_of(w));
         if (!name.empty()) preferred_output[w] = name;
     }
 
@@ -1893,7 +1889,7 @@ public:
         geom::Rectangle target;
         bool found = false;
         for (auto const& [id, name] : output_names)
-            if (name == saved.output && outputs.count(id)) {
+            if ((name == saved.output || output_key(id) == saved.output) && outputs.count(id)) {
                 target = outputs[id];
                 found = true;
             }
@@ -2085,7 +2081,7 @@ public:
         }
         t.workspace = pinned.count(w) ? -1 : workspace_of(w);
         auto const c = centre_of(state == mir_window_state_minimized ? t.floating : now);
-        t.output = output_name_at(c);
+        t.output = output_key_at(c);
         t.output_rect = output_at(c);
         umoja_sm::update(w, t);
     }
@@ -4545,7 +4541,10 @@ extern "C" int umoja_mir_run(int argc, char const** argv, UmojaConfig const* con
         }
     });
 
-    auto const idle = [](mir::Server& server) { umoja_idle_setup(server); };
+    auto const idle = [](mir::Server& server) {
+        umoja_idle_setup(server);
+        umoja_identity::install(server, set_slide_pace);
+    };
     auto const input = [](mir::Server& server) { umoja_input_setup(server); };
     auto const capture = [](mir::Server& server) {
         umoja_capture_setup(server);

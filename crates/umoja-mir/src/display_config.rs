@@ -326,6 +326,13 @@ fn drm_modes(card: &str, connector_id: u32) -> Option<Vec<(u32, u32, f64)>> {
         }
         let n = arg.count_modes as usize;
         let mut list = vec![DrmModeInfo::default(); n.max(1)];
+        // The first call left the property and encoder counts filled in; with
+        // null pointers the kernel would try to copy them out (EFAULT).
+        arg.count_props = 0;
+        arg.count_encoders = 0;
+        arg.props_ptr = 0;
+        arg.prop_values_ptr = 0;
+        arg.encoders_ptr = 0;
         arg.modes_ptr = list.as_mut_ptr() as u64;
         arg.count_modes = n as u32;
         // SAFETY: modes_ptr points to room for count_modes mode infos.

@@ -1055,6 +1055,18 @@ fn lid_closed_layout(
     Some((on, panels))
 }
 
+/// True if the saved layout has the panels off and a place for each monitor
+/// that stays on.
+fn layout_has_panels_off(yaml: &str, on: &[MonitorConfig], panels: &[MonitorConfig]) -> bool {
+    let Some(listed) = default_layout_outputs(yaml) else {
+        return false;
+    };
+    let state = |c: &MonitorConfig| {
+        listed.iter().find(|(name, _)| *name == c.connector).map(|(_, enabled)| *enabled)
+    };
+    panels.iter().all(|p| state(p) == Some(false)) && on.iter().all(|c| state(c).is_some())
+}
+
 /// Switch the built-in panel off while the lid is closed and another monitor
 /// is connected, and back on after, as mutter does: otherwise windows, the
 /// login screen and the unlock prompt can be where nobody sees them. True if
@@ -1089,6 +1101,12 @@ fn sync_lid(display_file: &str) -> bool {
                 *chosen = Some((names, p.connector.clone()));
             }
             *hidden = Some(HiddenPanel { panels, chosen: before });
+        } else if std::fs::read_to_string(&path).is_ok_and(|y| layout_has_panels_off(&y, &on, &panels)) {
+            // Written already, and Mir is yet to apply it. Where the monitors
+            // are now is not what to save: at login a dock's monitors can come
+            // back on other connectors, where they are at 0,0 at their default
+            // rate until Mir loads the layout that was just renamed for them.
+            return true;
         }
         drop(hidden);
         let configs = with_hidden_panel(on);
@@ -1600,6 +1618,30 @@ mod tests {
         // Already off.
         map.remove(&1);
         assert!(lid_closed_layout(&map, 2).is_none());
+    }
+
+    #[test]
+    fn layout_with_the_panel_off_is_kept() {
+        let monitor = |name: &str, enabled| MonitorConfig {
+            connector: name.into(),
+            enabled,
+            width: 2560,
+            height: 1440,
+            rate: 120.0,
+            scale: 1.0,
+            rotation: "normal",
+            ..Default::default()
+        };
+        let on = [monitor("DisplayPort-10", true), monitor("DisplayPort-11", true)];
+        let panel = [monitor("eDP-1", true)];
+        let yaml = |configs: &[MonitorConfig]| outputs::render_display_yaml(&[configs.to_vec()]);
+        let off = yaml(&[on[0].clone(), on[1].clone(), monitor("eDP-1", false)]);
+        assert!(layout_has_panels_off(&off, &on, &panel));
+        // The panel is on, or not mentioned.
+        assert!(!layout_has_panels_off(&yaml(&[on[0].clone(), on[1].clone(), panel[0].clone()]), &on, &panel));
+        assert!(!layout_has_panels_off(&yaml(&on), &on, &panel));
+        // A monitor has no place yet.
+        assert!(!layout_has_panels_off(&yaml(&[on[0].clone(), monitor("eDP-1", false)]), &on, &panel));
     }
 
     #[test]

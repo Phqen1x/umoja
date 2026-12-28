@@ -1,0 +1,653 @@
+Description: Survive monitors and docks changing while a frame is being drawn
+ Resuming a laptop from suspend on a USB4/MST dock ended the session: "Mir
+ fatal error: Output eDP-1 has no associated CRTC to wait on" (2026-12-28,
+ amdgpu, eDP and two DisplayPort monitors on the dock). Every app was lost.
+ .
+ On a hotplug event the main loop calls refresh_hardware_state() on every
+ RealKMSOutput, which replaces its connector and its CRTC, or drops the CRTC
+ if the kernel shows none. The compositor thread of that output may be
+ between schedule_page_flip() and wait_for_page_flip() then, and waiting
+ without a CRTC was a fatal error. Nothing guarded those members, so the
+ compositor and input threads could also use freed ones.
+ .
+ - wait_for_page_flip() waits on the CRTC the flip was scheduled on, and
+   returns if this output has no flip to wait for.
+ - state_mutex guards the connector, CRTC, mode and offset. It isn't held
+   while waiting for a flip or, on a hotplug, while probing the connector.
+ - clear_crtc() used the CRTC even when ensure_crtc() had found none (a
+   segfault for an output that was just unplugged).
+ - mode_index can be past the end of a refreshed, shorter mode list; it is
+   checked now.
+ - A connector that is gone (a dock's MST connectors are removed with it)
+   counts as disconnected, instead of being fatal in reset() or throwing out
+   of the main loop or a compositor thread.
+ .
+ The new unit tests fail or crash without the change. One old test expected
+ waiting without a scheduled flip to be fatal; in a group of cloned outputs
+ that is what happens when only one of them could flip.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-28
+---
+diff --git a/src/platform/graphics/kms/drm_mode_resources.cpp b/src/platform/graphics/kms/drm_mode_resources.cpp
+index 8c71797..f9f0347 100644
+--- a/src/platform/graphics/kms/drm_mode_resources.cpp
++++ b/src/platform/graphics/kms/drm_mode_resources.cpp
+@@ -92,7 +92,19 @@ void mgk::DRMModeResources::for_each_connector(std::function<void(DRMModeConnect
+ {
+     for (int i = 0; i < resources->count_connectors; i++)
+     {
+-        f(get_connector(drm_fd, resources->connectors[i]));
++        DRMModeConnectorUPtr connector{nullptr, &drmModeFreeConnector};
++        try
++        {
++            connector = get_connector(drm_fd, resources->connectors[i]);
++        }
++        catch (std::system_error const& error)
++        {
++            /* Unplugging a dock removes its connectors, perhaps since we got the list */
++            if (error.code() != std::errc::no_such_file_or_directory)
++                throw;
++            continue;
++        }
++        f(std::move(connector));
+     }
+ }
+ 
+diff --git a/src/platforms/gbm-kms/server/kms/real_kms_output.cpp b/src/platforms/gbm-kms/server/kms/real_kms_output.cpp
+index c837f2b..37b3f15 100644
+--- a/src/platforms/gbm-kms/server/kms/real_kms_output.cpp
++++ b/src/platforms/gbm-kms/server/kms/real_kms_output.cpp
+@@ -25,6 +25,7 @@
+ #include <string.h> // strcmp
+ 
+ #include <boost/throw_exception.hpp>
++#include <algorithm>
+ #include <map>
+ #include <system_error>
+ #include <xf86drm.h>
+@@ -175,23 +176,41 @@ mgg::RealKMSOutput::~RealKMSOutput()
+     take_crtc(nullptr);
+ }
+ 
++drmModeModeInfo* mgg::RealKMSOutput::current_mode() const
++{
++    /* A refresh can leave the connector with fewer modes than it had when
++     * mode_index was chosen, or none. */
++    if (!connector->modes || mode_index >= static_cast<size_t>(std::max(connector->count_modes, 0)))
++        return nullptr;
++    return &connector->modes[mode_index];
++}
++
++void mgg::RealKMSOutput::mark_disconnected(char const* reason)
++{
++    mir::log_warning("Output %s is gone: %s", mgk::connector_name(connector).c_str(), reason);
++    connector->connection = DRM_MODE_DISCONNECTED;
++    connector->encoder_id = 0;
++}
++
+ uint32_t mgg::RealKMSOutput::id() const
+ {
++    std::lock_guard state_lock{state_mutex};
+     return connector->connector_id;
+ }
+ 
+ void mgg::RealKMSOutput::reset()
+ {
+-    kms::DRMModeResources resources{drm_fd_};
++    std::lock_guard state_lock{state_mutex};
+ 
+     /* Update the connector to ensure we have the latest information */
+     try
+     {
+-        connector = resources.connector(connector->connector_id);
++        connector = kms::get_connector(drm_fd_, connector->connector_id);
+     }
+     catch (std::exception const& e)
+     {
+-        fatal_error(e.what());
++        /* A dock's DisplayPort MST connectors are removed with the dock */
++        mark_disconnected(e.what());
+     }
+ 
+     // TODO: What if we can't locate the DPMS property?
+@@ -214,31 +233,39 @@ void mgg::RealKMSOutput::reset()
+ 
+ geom::Size mgg::RealKMSOutput::size() const
+ {
++    std::lock_guard state_lock{state_mutex};
+     // Disconnected hardware has no modes: invent a size
+     if (connector->connection == DRM_MODE_DISCONNECTED)
+         return {0, 0};
+ 
+-    drmModeModeInfo const& mode(connector->modes[mode_index]);
+-    return {mode.hdisplay, mode.vdisplay};
++    auto const mode = current_mode();
++    if (!mode)
++        return {0, 0};
++
++    return {mode->hdisplay, mode->vdisplay};
+ }
+ 
+ unsigned mgg::RealKMSOutput::max_refresh_rate() const
+ {
++    std::lock_guard state_lock{state_mutex};
+     if (connector->connection == DRM_MODE_DISCONNECTED)
+         return 1;
+ 
+-    drmModeModeInfo const& current_mode = connector->modes[mode_index];
+-    return current_mode.vrefresh;
++    /* The caller divides by this */
++    auto const mode = current_mode();
++    return mode && mode->vrefresh ? mode->vrefresh : 60;
+ }
+ 
+ void mgg::RealKMSOutput::configure(geom::Displacement offset, size_t kms_mode_index)
+ {
++    std::lock_guard state_lock{state_mutex};
+     fb_offset = offset;
+     mode_index = kms_mode_index;
+ }
+ 
+ bool mgg::RealKMSOutput::set_crtc(FBHandle const& fb)
+ {
++    std::lock_guard state_lock{state_mutex};
+     if (!ensure_crtc())
+     {
+         mir::log_error("Output %s has no associated CRTC to set a framebuffer on",
+@@ -249,7 +276,7 @@ bool mgg::RealKMSOutput::set_crtc(FBHandle const& fb)
+     auto ret = drmModeSetCrtc(drm_fd_, current_crtc->crtc_id,
+                               fb, fb_offset.dx.as_int(), fb_offset.dy.as_int(),
+                               &connector->connector_id, 1,
+-                              &connector->modes[mode_index]);
++                              current_mode());  // The kernel refuses a null mode
+     if (ret)
+     {
+         mir::log_error("Failed to set CRTC: %s (%i)", mir::errno_to_cstr(-ret), -ret);
+@@ -263,22 +290,22 @@ bool mgg::RealKMSOutput::set_crtc(FBHandle const& fb)
+ 
+ bool mgg::RealKMSOutput::has_crtc_mismatch()
+ {
++    std::lock_guard state_lock{state_mutex};
+     if (!ensure_crtc())
+     {
+         mir::log_error("Output %s has no associated CRTC to get ", mgk::connector_name(connector).c_str());
+         return true;
+     }
+ 
+-    return !kms_modes_are_equal(current_crtc->mode, connector->modes[mode_index]);
++    auto const mode = current_mode();
++    return !mode || !kms_modes_are_equal(current_crtc->mode, *mode);
+ }
+ 
+ void mgg::RealKMSOutput::clear_crtc()
+ {
+-    try
+-    {
+-        ensure_crtc();
+-    }
+-    catch (...)
++    std::lock_guard state_lock{state_mutex};
++
++    if (!ensure_crtc())
+     {
+         /*
+          * In order to actually clear the output, we need to have a crtc
+@@ -320,6 +347,8 @@ void mgg::RealKMSOutput::clear_crtc()
+ bool mgg::RealKMSOutput::schedule_page_flip(FBHandle const& fb)
+ {
+     std::unique_lock lg(power_mutex);
++    std::lock_guard state_lock{state_mutex};
++    scheduled_flip_crtc = 0;
+     if (power_mode != mir_power_mode_on)
+         return true;
+     if (!current_crtc)
+@@ -328,27 +357,39 @@ bool mgg::RealKMSOutput::schedule_page_flip(FBHandle const& fb)
+                        mgk::connector_name(connector).c_str());
+         return false;
+     }
+-    return page_flipper->schedule_flip(
++    if (!page_flipper->schedule_flip(
+         current_crtc->crtc_id,
+         fb,
+-        connector->connector_id);
++        connector->connector_id))
++    {
++        return false;
++    }
++    scheduled_flip_crtc = current_crtc->crtc_id;
++    return true;
+ }
+ 
+ void mgg::RealKMSOutput::wait_for_page_flip()
+ {
+     std::unique_lock lg(power_mutex);
+-    if (power_mode != mir_power_mode_on)
+-        return;
+-    if (!current_crtc)
++
++    /*
++     * Wait on the CRTC the flip was scheduled on, not on current_crtc: a
++     * hotplug may have changed or dropped that since. The kernel still sends
++     * the event for the flip it accepted.
++     */
++    uint32_t flip_crtc;
+     {
+-        fatal_error("Output %s has no associated CRTC to wait on",
+-                   mgk::connector_name(connector).c_str());
++        std::lock_guard state_lock{state_mutex};
++        flip_crtc = std::exchange(scheduled_flip_crtc, 0);
+     }
+-    page_flipper->wait_for_flip(current_crtc->crtc_id);
++    if (power_mode != mir_power_mode_on || !flip_crtc)
++        return;
++    page_flipper->wait_for_flip(flip_crtc);
+ }
+ 
+ bool mgg::RealKMSOutput::set_cursor_image(gbm_bo* buffer)
+ {
++    std::lock_guard state_lock{state_mutex};
+     int result = 0;
+     if (current_crtc)
+     {
+@@ -371,6 +412,7 @@ bool mgg::RealKMSOutput::set_cursor_image(gbm_bo* buffer)
+ 
+ void mgg::RealKMSOutput::move_cursor(geometry::Point destination)
+ {
++    std::lock_guard state_lock{state_mutex};
+     if (current_crtc)
+     {
+         if (auto result = drmModeMoveCursor(drm_fd_, current_crtc->crtc_id,
+@@ -385,6 +427,7 @@ void mgg::RealKMSOutput::move_cursor(geometry::Point destination)
+ 
+ bool mgg::RealKMSOutput::clear_cursor()
+ {
++    std::lock_guard state_lock{state_mutex};
+     int result = 0;
+     if (current_crtc)
+     {
+@@ -401,6 +444,7 @@ bool mgg::RealKMSOutput::clear_cursor()
+ 
+ bool mgg::RealKMSOutput::has_cursor_image() const
+ {
++    std::lock_guard state_lock{state_mutex};
+     return has_cursor_;
+ }
+ 
+@@ -414,20 +458,30 @@ bool mgg::RealKMSOutput::ensure_crtc()
+     if (connector->connection != DRM_MODE_CONNECTED)
+         return false;
+ 
+-    // Update the connector as we may unexpectedly fail in find_crtc_and_index_for_connector()
+-    // https://github.com/canonical/mir/issues/2661
+-    connector = kms::get_connector(drm_fd_, connector->connector_id);
++    try
++    {
++        // Update the connector as we may unexpectedly fail in find_crtc_and_index_for_connector()
++        // https://github.com/canonical/mir/issues/2661
++        connector = kms::get_connector(drm_fd_, connector->connector_id);
+ 
+-    std::lock_guard lock{claims_mutex};
+-    auto crtc = mgk::find_crtc_for_connector(drm_fd_, connector);
+-    if (crtc && held_by_another(drm_fd_, crtc->crtc_id, connector->connector_id))
++        std::lock_guard lock{claims_mutex};
++        auto crtc = mgk::find_crtc_for_connector(drm_fd_, connector);
++        if (crtc && held_by_another(drm_fd_, crtc->crtc_id, connector->connector_id))
++        {
++            /* Another output was given that CRTC and hasn't set a mode on it yet */
++            crtc = free_crtc_for(drm_fd_, connector);
++            if (!crtc)
++                mir::log_warning("No free CRTC for output %s", mgk::connector_name(connector).c_str());
++        }
++        take_crtc_locked(std::move(crtc));
++    }
++    catch (std::exception const& e)
+     {
+-        /* Another output was given that CRTC and hasn't set a mode on it yet */
+-        crtc = free_crtc_for(drm_fd_, connector);
+-        if (!crtc)
+-            mir::log_warning("No free CRTC for output %s", mgk::connector_name(connector).c_str());
++        /* No CRTC to be had, or a connector went away while we looked */
++        mir::log_warning("Can't find a CRTC for output %s: %s",
++                         mgk::connector_name(connector).c_str(), e.what());
++        return false;
+     }
+-    take_crtc_locked(std::move(crtc));
+ 
+     return (current_crtc != nullptr);
+ }
+@@ -450,6 +504,7 @@ void mgg::RealKMSOutput::set_power_mode(MirPowerMode mode)
+ 
+     if (power_mode != mode)
+     {
++        std::lock_guard state_lock{state_mutex};
+         power_mode = mode;
+         drmModeConnectorSetProperty(
+             drm_fd_,
+@@ -467,6 +522,8 @@ void mgg::RealKMSOutput::set_gamma(mg::GammaCurves const& gamma)
+         return;
+     }
+ 
++    std::lock_guard state_lock{state_mutex};
++
+     if (!ensure_crtc())
+     {
+         mir::log_warning("Output %s has no associated CRTC to set gamma on",
+@@ -498,18 +555,34 @@ void mgg::RealKMSOutput::set_gamma(mg::GammaCurves const& gamma)
+ 
+ void mgg::RealKMSOutput::refresh_hardware_state()
+ {
+-    connector = kms::get_connector(drm_fd_, connector->connector_id);
+-    kms::DRMModeCrtcUPtr crtc;
+-
+-    if (connector->encoder_id)
++    /* The probe can be slow, so ask before taking the lock */
++    kms::DRMModeConnectorUPtr fresh{nullptr, &drmModeFreeConnector};
++    kms::DRMModeCrtcUPtr crtc{nullptr, &drmModeFreeCrtc};
++    std::string gone;
++    try
+     {
+-        auto encoder = kms::get_encoder(drm_fd_, connector->encoder_id);
++        fresh = kms::get_connector(drm_fd_, id());
+ 
+-        if (encoder->crtc_id)
++        if (fresh->encoder_id)
+         {
+-            crtc = kms::get_crtc(drm_fd_, encoder->crtc_id);
++            auto encoder = kms::get_encoder(drm_fd_, fresh->encoder_id);
++
++            if (encoder->crtc_id)
++            {
++                crtc = kms::get_crtc(drm_fd_, encoder->crtc_id);
++            }
+         }
+     }
++    catch (std::exception const& e)
++    {
++        gone = e.what();
++    }
++
++    std::lock_guard state_lock{state_mutex};
++    if (fresh)
++        connector = std::move(fresh);
++    else
++        mark_disconnected(gone.c_str());
+     take_crtc(std::move(crtc));
+ }
+ 
+@@ -635,6 +708,7 @@ std::vector<uint8_t> edid_for_connector(int drm_fd, uint32_t connector_id)
+ void mgg::RealKMSOutput::update_from_hardware_state(
+     DisplayConfigurationOutput& output) const
+ {
++    std::lock_guard state_lock{state_mutex};
+     DisplayConfigurationOutputType const type{
+         kms_connector_type_to_output_type(connector->connector_type)};
+     geom::Size physical_size{connector->mmWidth, connector->mmHeight};
+@@ -717,5 +791,6 @@ int mgg::RealKMSOutput::drm_fd() const
+ 
+ bool mgg::RealKMSOutput::connected() const
+ {
++    std::lock_guard state_lock{state_mutex};
+     return connector->connection == DRM_MODE_CONNECTED;
+ }
+diff --git a/src/platforms/gbm-kms/server/kms/real_kms_output.h b/src/platforms/gbm-kms/server/kms/real_kms_output.h
+index aa03992..cf08752 100644
+--- a/src/platforms/gbm-kms/server/kms/real_kms_output.h
++++ b/src/platforms/gbm-kms/server/kms/real_kms_output.h
+@@ -69,12 +69,16 @@ public:
+     bool connected() const override;
+ 
+ private:
++    /* These need state_mutex held */
+     bool ensure_crtc();
+-    void restore_saved_crtc();
++    drmModeModeInfo* current_mode() const;
++    void mark_disconnected(char const* reason);
+     /* Hold crtc (or none) as this output's, keeping the server's list of held CRTCs */
+     void take_crtc(kms::DRMModeCrtcUPtr crtc);
+     void take_crtc_locked(kms::DRMModeCrtcUPtr crtc);
+ 
++    void restore_saved_crtc();
++
+     int const drm_fd_;
+     std::shared_ptr<PageFlipper> const page_flipper;
+ 
+@@ -89,6 +93,16 @@ private:
+     MirPowerMode power_mode;
+     int dpms_enum_id;
+ 
++    /* CRTC of the flip schedule_page_flip() started and nobody has waited for, or 0 */
++    uint32_t scheduled_flip_crtc{0};
++
++    /*
++     * A hotplug refreshes the connector and CRTC on the main loop while the
++     * compositor and input threads use them. state_mutex guards those, the
++     * mode, the offset and scheduled_flip_crtc. It is never held while waiting
++     * for a page flip. Take power_mutex first if both are needed.
++     */
++    std::mutex mutable state_mutex;
+     std::mutex power_mutex;
+ };
+ 
+diff --git a/src/platforms/gbm-kms/server/kms/real_kms_output_container.cpp b/src/platforms/gbm-kms/server/kms/real_kms_output_container.cpp
+index 8e4343e..b667a59 100644
+--- a/src/platforms/gbm-kms/server/kms/real_kms_output_container.cpp
++++ b/src/platforms/gbm-kms/server/kms/real_kms_output_container.cpp
+@@ -41,7 +41,7 @@ void mgg::RealKMSOutputContainer::update_from_hardware_state()
+ 
+     auto const resources = std::make_unique<kms::DRMModeResources>(drm_fd);
+ 
+-    for (auto &&connector : resources->connectors())
++    resources->for_each_connector([&](kms::DRMModeConnectorUPtr connector)
+     {
+         // Caution: O(n²) here, but n is the number of outputs, so should
+         // conservatively be << 100.
+@@ -71,7 +71,7 @@ void mgg::RealKMSOutputContainer::update_from_hardware_state()
+                 std::move(connector),
+                 page_flipper));
+         }
+-    }
++    });
+ 
+     outputs = new_outputs;
+ }
+diff --git a/tests/unit-tests/platforms/gbm-kms/kms/test_real_kms_output.cpp b/tests/unit-tests/platforms/gbm-kms/kms/test_real_kms_output.cpp
+index 6b08a7e..7f7df6b 100644
+--- a/tests/unit-tests/platforms/gbm-kms/kms/test_real_kms_output.cpp
++++ b/tests/unit-tests/platforms/gbm-kms/kms/test_real_kms_output.cpp
+@@ -26,6 +26,9 @@
+ 
+ #include <stdexcept>
+ 
++#include <atomic>
++#include <thread>
++
+ #include <gtest/gtest.h>
+ #include <gmock/gmock.h>
+ #include <fcntl.h>
+@@ -168,6 +171,29 @@ public:
+         mock_drm.prepare(drm_device);
+     }
+ 
++    void setup_output_that_lost_its_crtc()
++    {
++        mock_drm.reset(drm_device);
++        mock_drm.add_crtc(drm_device, crtc_ids[0], drmModeModeInfo());
++        mock_drm.add_encoder(drm_device, encoder_ids[0], invalid_id, 0x1);
++        mock_drm.add_connector(
++            drm_device,
++            connector_ids[0],
++            DRM_MODE_CONNECTOR_VGA,
++            DRM_MODE_CONNECTED,
++            invalid_id,
++            modes_empty,
++            possible_encoder_ids1,
++            geom::Size());
++        mock_drm.prepare(drm_device);
++    }
++
++    void remove_connector()
++    {
++        ON_CALL(mock_drm, drmModeGetConnector(_, connector_ids[0]))
++            .WillByDefault(InvokeWithoutArgs([]() -> drmModeConnector* { errno = ENOENT; return nullptr; }));
++    }
++
+     void append_fb_id(uint32_t fb_id)
+     {
+         EXPECT_CALL(mock_drm, drmModeAddFB2(_,_,_,_,_,_,_,_,_))
+@@ -311,9 +337,9 @@ TEST_F(RealKMSOutputTest, set_crtc_failure_is_handled_gracefully)
+     EXPECT_NO_THROW({
+         EXPECT_FALSE(output.schedule_page_flip(*fb));
+     });
+-    EXPECT_THROW({  // schedule failed. It's programmer error if you then wait.
++    EXPECT_NO_THROW({  // Another output of the group may have a flip to wait for
+         output.wait_for_page_flip();
+-    }, std::runtime_error);
++    });
+ }
+ 
+ TEST_F(RealKMSOutputTest, clear_crtc_gets_crtc_if_none_is_current)
+@@ -555,3 +581,143 @@ TEST_F(RealKMSOutputTest, drm_set_gamma_failure_does_not_throw)
+ 
+     EXPECT_NO_THROW(output.set_gamma(gamma););
+ }
++
++TEST_F(RealKMSOutputTest, waits_for_scheduled_flip_when_hotplug_drops_the_crtc)
++{
++    mir::FatalErrorStrategy on_error{mir::fatal_error_except};
++
++    setup_outputs_connected_crtc();
++    MockKMSFramebuffer const fb{42};
++
++    mgg::RealKMSOutput output{
++        drm_fd,
++        mg::kms::get_connector(drm_fd, connector_ids[0]),
++        mt::fake_shared(mock_page_flipper)};
++
++    EXPECT_CALL(mock_page_flipper, schedule_flip(crtc_ids[0], _, _)).WillOnce(Return(true));
++    EXPECT_CALL(mock_page_flipper, wait_for_flip(crtc_ids[0])).Times(1);
++
++    ASSERT_TRUE(output.set_crtc(fb));
++    ASSERT_TRUE(output.schedule_page_flip(fb));
++
++    setup_output_that_lost_its_crtc();
++    output.refresh_hardware_state();
++
++    EXPECT_NO_THROW(output.wait_for_page_flip());
++}
++
++TEST_F(RealKMSOutputTest, clear_crtc_of_unplugged_output_does_nothing)
++{
++    setup_outputs_connected_crtc();
++
++    mgg::RealKMSOutput output{
++        drm_fd,
++        mg::kms::get_connector(drm_fd, connector_ids[0]),
++        mt::fake_shared(mock_page_flipper)};
++
++    mock_drm.reset(drm_device);
++    mock_drm.add_connector(
++        drm_device,
++        connector_ids[0],
++        DRM_MODE_CONNECTOR_VGA,
++        DRM_MODE_DISCONNECTED,
++        invalid_id,
++        modes_empty,
++        possible_encoder_ids1,
++        geom::Size());
++    mock_drm.prepare(drm_device);
++    output.refresh_hardware_state();
++
++    EXPECT_CALL(mock_drm, drmModeSetCrtc(_, _, 0, 0, 0, nullptr, 0, nullptr)).Times(0);
++    output.clear_crtc();
++}
++
++TEST_F(RealKMSOutputTest, removed_connector_counts_as_disconnected)
++{
++    mir::FatalErrorStrategy on_error{mir::fatal_error_except};
++
++    setup_outputs_connected_crtc();
++    MockKMSFramebuffer const fb{42};
++
++    mgg::RealKMSOutput output{
++        drm_fd,
++        mg::kms::get_connector(drm_fd, connector_ids[0]),
++        mt::fake_shared(mock_page_flipper)};
++    ASSERT_TRUE(output.connected());
++
++    remove_connector();
++
++    EXPECT_NO_THROW(output.refresh_hardware_state());
++    EXPECT_FALSE(output.connected());
++    EXPECT_NO_THROW(output.reset());
++    EXPECT_NO_THROW(EXPECT_FALSE(output.set_crtc(fb)));
++    EXPECT_NO_THROW(output.clear_crtc());
++}
++
++TEST_F(RealKMSOutputTest, mode_beyond_the_refreshed_mode_list_is_not_used)
++{
++    setup_outputs_connected_crtc();
++
++    mgg::RealKMSOutput output{
++        drm_fd,
++        mg::kms::get_connector(drm_fd, connector_ids[0]),
++        mt::fake_shared(mock_page_flipper)};
++    output.configure({}, 3);
++
++    EXPECT_THAT(output.size(), Eq(geom::Size{}));
++    EXPECT_THAT(output.max_refresh_rate(), Gt(0u));
++    EXPECT_TRUE(output.has_crtc_mismatch());
++}
++
++TEST_F(RealKMSOutputTest, survives_hotplug_refreshes_while_drawing)
++{
++    setup_outputs_connected_crtc();
++    MockKMSFramebuffer const fb{42};
++
++    /* A fresh allocation each time, as libdrm does, so stale pointers are caught */
++    drmModeEncoder with_crtc{};
++    with_crtc.encoder_id = encoder_ids[0];
++    with_crtc.crtc_id = crtc_ids[0];
++    with_crtc.possible_crtcs = 0x1;
++    drmModeEncoder without_crtc{with_crtc};
++    without_crtc.crtc_id = invalid_id;
++    std::atomic<bool> has_crtc{true};
++    ON_CALL(mock_drm, drmModeGetEncoder(_, encoder_ids[0]))
++        .WillByDefault(InvokeWithoutArgs([&] { return has_crtc ? &with_crtc : &without_crtc; }));
++    ON_CALL(mock_drm, drmModeGetCrtc(_, crtc_ids[0]))
++        .WillByDefault(InvokeWithoutArgs([&]
++            {
++                auto const crtc = new drmModeCrtc{};
++                crtc->crtc_id = crtc_ids[0];
++                return crtc;
++            }));
++    ON_CALL(mock_drm, drmModeFreeCrtc(_))
++        .WillByDefault(Invoke([](drmModeCrtcPtr crtc) { delete crtc; }));
++
++    {
++        mgg::RealKMSOutput output{
++            drm_fd,
++            mg::kms::get_connector(drm_fd, connector_ids[0]),
++            mt::fake_shared(null_page_flipper)};
++
++        std::atomic<bool> done{false};
++        std::thread hotplug{[&]
++            {
++                while (!done)
++                {
++                    has_crtc = !has_crtc;
++                    output.refresh_hardware_state();
++                }
++            }};
++
++        for (int frame = 0; frame != 5000; ++frame)
++        {
++            if (!output.schedule_page_flip(fb))
++                output.set_crtc(fb);
++            output.move_cursor({frame, frame});
++            output.wait_for_page_flip();
++        }
++        done = true;
++        hotplug.join();
++    }
++}

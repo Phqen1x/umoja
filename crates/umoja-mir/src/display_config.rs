@@ -301,6 +301,7 @@ fn drm_modes(card: &str, connector_id: u32) -> Option<Vec<(u32, u32, f64)>> {
         .read(true)
         .write(true)
         .open(format!("/dev/dri/{card}"))
+        .inspect_err(|e| tracing::warn!(card, error = %e, "cannot open DRM node for mode rates"))
         .ok()?;
     let fd = file.as_raw_fd();
     let req = getconnector_request();
@@ -320,6 +321,7 @@ fn drm_modes(card: &str, connector_id: u32) -> Option<Vec<(u32, u32, f64)>> {
         arg.encoders_ptr = 0;
         // SAFETY: arg is a valid drm_mode_get_connector for this ioctl.
         if unsafe { libc::ioctl(fd, req, &mut arg) } != 0 {
+            tracing::warn!(card, connector_id, error = %std::io::Error::last_os_error(), "GETCONNECTOR failed");
             return None;
         }
         let n = arg.count_modes as usize;
@@ -1161,6 +1163,13 @@ mod tests {
                     None => c.to_string(),
                 };
                 println!("{n} ({mir}): {:?}", kernel_mode_rates(&mir));
+                if let Some((card, _)) = n.split_once('-') {
+                    let open = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(format!("/dev/dri/{card}"));
+                    println!("  open /dev/dri/{card} rw: {:?}", open.map(|_| ()));
+                }
             }
         }
     }
